@@ -80,6 +80,25 @@ keep render templates/npmrc.tmpl --scope npm --stdout                 # or to st
 Placeholders resolve by the secret's name (`{{$npm}}`) or its env name (`{{$NPM_TOKEN}}`).
 An unknown placeholder fails loudly. The clipboard output target is compiled out.
 
+## Onboarding agents
+
+Agents should **never read a secret into their context** — that leaks it to the model
+provider, the transcript, and logs. The rule is: inject the credential into the child
+process with `keep exec` (or a config file with `keep render`); never `keep get`.
+
+`keep agents` generates a managed instruction block (from vault metadata — never values)
+for `CLAUDE.md`, `AGENTS.md`, or `.cursor/rules`. It's rendered through a built-in spark
+template you can override with `--template`, and written between markers so re-runs update
+in place without touching the rest of the file.
+
+```sh
+keep agents --as claude --out AGENTS.md    # insert/update the managed block in place
+keep agents --stdout                        # print it instead
+```
+
+Set `KEEP_AGENT=<name>` in each agent's environment so every call is attributed and scoped
+automatically; scope secrets to those names with `keep add --allow <name>`.
+
 ## Git credential helper
 
 ```sh
@@ -134,6 +153,7 @@ systemctl --user enable --now keep.service
 | `keep exec [--as a] --scope n,m -- <cmd>` | run a command with secrets in the child env only |
 | `keep env <names...> [--as a]` | print `export VAR=...` lines (whole-shell load) |
 | `keep render <tmpl> --scope n [--as a] [--out f \| --stdout]` | fill a template from the vault |
+| `keep agents [--out f] [--as a] [--template t]` | generate/update the agent instruction block |
 | `keep git-credential <get\|store\|erase>` | git credential helper protocol |
 | `keep daemon [--ttl secs]` | run the broker daemon |
 | `keep lock` / `keep status` | drop in-memory vault / show state |

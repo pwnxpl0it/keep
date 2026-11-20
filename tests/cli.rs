@@ -132,6 +132,33 @@ fn render_fills_from_vault_and_fails_on_missing() {
 }
 
 #[test]
+fn agents_block_is_generated_and_idempotent() {
+    let env = Env::new();
+    init_with_github(&env);
+    let doc = env.dir.path().join("AGENTS.md");
+    std::fs::write(&doc, "# My project\n\nSome existing notes.\n").unwrap();
+
+    let (ok, _, err) = env.run(&["agents", "--out", doc.to_str().unwrap(), "--as", "claude"], None);
+    assert!(ok, "agents failed: {err}");
+    let body = std::fs::read_to_string(&doc).unwrap();
+
+    // Preserves existing content, adds a marked block with usage + metadata, no values.
+    assert!(body.contains("# My project"), "existing content lost");
+    assert!(body.contains("<!-- keep:managed:start -->"));
+    assert!(body.contains("<!-- keep:managed:end -->"));
+    assert!(body.contains("keep exec"), "missing the golden-rule guidance");
+    assert!(body.contains("GITHUB_TOKEN"), "missing secret metadata");
+    assert!(body.contains("agent `claude`"));
+    assert!(!body.contains("ghp_TESTVALUE"), "agents block leaked a secret value");
+
+    // Re-running replaces the region in place (exactly one marker pair).
+    env.run(&["agents", "--out", doc.to_str().unwrap(), "--as", "claude"], None);
+    let body2 = std::fs::read_to_string(&doc).unwrap();
+    assert_eq!(body2.matches("<!-- keep:managed:start -->").count(), 1, "block duplicated on re-run");
+    assert!(body2.contains("# My project"));
+}
+
+#[test]
 fn audit_records_access() {
     let env = Env::new();
     init_with_github(&env);
