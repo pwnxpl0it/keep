@@ -1,5 +1,5 @@
-//! `keep tui` — a terminal dashboard for the vault: browse, add, edit, delete, reveal
-//! values, watch the live audit feed, and lock.
+//! `keep tui` — a terminal dashboard for the vault: browse, add, edit, delete, reveal,
+//! copy, exec, a command palette, pane switching, watch the live audit feed, and lock.
 
 use crate::client;
 use crate::config::Paths;
@@ -7,12 +7,34 @@ use crate::protocol::{Request, SecretMeta};
 use crate::resolve::{GetOutcome, PutSpec, Resolver};
 use crate::vault::derive_env_name;
 use anyhow::Result;
+use base64::Engine;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use std::io::Write;
 use std::time::{Duration, Instant};
 
 const FIELD_LABELS: [&str; 5] = ["name", "env", "hosts", "allow", "value"];
+
+/// Which pane the `tab` key / navigation keys act on.
+#[derive(Clone, Copy, PartialEq)]
+enum Focus {
+    Secrets,
+    Audit,
+}
+
+/// Command palette entries (`:`), in display order.
+const COMMANDS: [(&str, &str); 9] = [
+    ("reveal", "show/hide the selected value"),
+    ("copy", "copy the value to the clipboard (OSC52)"),
+    ("exec", "run a command with the secret in its env"),
+    ("add", "add a new secret"),
+    ("edit", "edit the selected secret"),
+    ("delete", "remove the selected secret"),
+    ("lock", "drop the in-memory vault"),
+    ("filter", "filter the secret list"),
+    ("quit", "exit keep"),
+];
 
 /// Add/edit form state. `editing` holds the original name when editing.
 struct Form {
@@ -74,6 +96,11 @@ struct App<'a> {
     last_tick: Instant,
     form: Option<Form>,
     confirm_delete: Option<String>,
+    exec_input: Option<String>,
+    palette: Option<(String, usize)>, // (query, selected index)
+    focus: Focus,
+    audit_scroll: usize,
+    should_quit: bool,
 }
 
 impl<'a> App<'a> {
@@ -103,6 +130,11 @@ impl<'a> App<'a> {
             last_tick: Instant::now(),
             form: None,
             confirm_delete: None,
+            exec_input: None,
+            palette: None,
+            focus: Focus::Secrets,
+            audit_scroll: 0,
+            should_quit: false,
         };
         app.load_audit();
         Ok(app)
@@ -275,6 +307,81 @@ impl<'a> App<'a> {
         }
     }
 
+    fn request_delete(&mut self) {
+        if self.locked {
+            self.message = Some("unlock first".into());
+            return;
+        }
+        if let Some(i) = self.current() {
+            self.confirm_delete = Some(self.secrets[i].name.clone());
+        }
+    }
+
+    /// Copy the selected secret's value to the clipboard via OSC52.
+    fn copy_selected(&mut self) {
+        if self.locked {
+            self.message = Some("vault is locked".into());
+            return;
+        }
+        let Some(i) = self.current() else { return };
+        let name = self.secrets[i].name.clone();
+        match self.resolver.get(&name, &self.agent) {
+            Ok(GetOutcome::Value { value, .. }) => {
+                osc52_copy(&value);
+                self.message = Some(format!("copied '{name}' to clipboard"));
+            }
+            Ok(GetOutcome::Denied(r)) => self.message = Some(format!("access denied — {r}")),
+            Ok(GetOutcome::NotFound) => self.message = Some("not found".into()),
+            Err(e) => self.message = Some(e.to_string()),
+        }
+        self.load_audit();
+    }
+
+    fn open_filter(&mut self) {
+        self.filtering = true;
+        self.filter.clear();
+        self.state.select(Some(0));
+    }
+
+    fn toggle_focus(&mut self) {
+        self.focus = match self.focus {
+            Focus::Secrets => Focus::Audit,
+            Focus::Audit => Focus::Secrets,
+        };
+    }
+
+    fn scroll_audit(&mut self, delta: i64) {
+        let max = self.audit.len().saturating_sub(1);
+        let cur = self.audit_scroll as i64;
+        self.audit_scroll = (cur + delta).clamp(0, max as i64) as usize;
+    }
+
+    fn palette_matches(query: &str) -> Vec<usize> {
+        let q = query.to_lowercase();
+        COMMANDS
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, _))| q.is_empty() || name.contains(&q))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Run a command-palette entry by name.
+    fn run_command(&mut self, cmd: &str) {
+        match cmd {
+            "reveal" => self.toggle_reveal(),
+            "copy" => self.copy_selected(),
+            "exec" => self.exec_input = Some(String::new()),
+            "add" => self.open_add(),
+            "edit" => self.open_edit(),
+            "delete" => self.request_delete(),
+            "lock" => self.lock(),
+            "filter" => self.open_filter(),
+            "quit" => self.should_quit = true,
+            _ => {}
+        }
+    }
+
     fn load_audit(&mut self) {
         let path = self.paths.audit_file();
         let Ok(content) = std::fs::read_to_string(&path) else {
@@ -314,10 +421,7 @@ pub fn run(paths: &Paths) -> Result<()> {
     res
 }
 
-fn event_loop<B: Backend>(
-    terminal: &mut Terminal<B>,
-    app: &mut App,
-) -> Result<()> {
+fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
     loop {
         terminal.draw(|f| draw(f, app))?;
         if event::poll(Duration::from_millis(250))? {
@@ -330,95 +434,208 @@ fn event_loop<B: Backend>(
                 }
                 app.message = None;
 
-                // --- add/edit form has priority ---
-                if app.form.is_some() {
-                    match key.code {
-                        KeyCode::Esc => app.form = None,
-                        KeyCode::Enter => app.submit_form(),
-                        KeyCode::Tab | KeyCode::Down => {
-                            if let Some(f) = app.form.as_mut() {
-                                f.idx = (f.idx + 1) % FIELD_LABELS.len();
-                            }
-                        }
-                        KeyCode::BackTab | KeyCode::Up => {
-                            if let Some(f) = app.form.as_mut() {
-                                f.idx = (f.idx + FIELD_LABELS.len() - 1) % FIELD_LABELS.len();
-                            }
-                        }
-                        KeyCode::Backspace => {
-                            if let Some(f) = app.form.as_mut() {
-                                f.fields[f.idx].pop();
-                            }
-                        }
-                        KeyCode::Char(c) => {
-                            if let Some(f) = app.form.as_mut() {
-                                f.fields[f.idx].push(c);
-                            }
-                        }
-                        _ => {}
-                    }
-                    app.tick();
-                    continue;
-                }
-
-                // --- delete confirmation ---
-                if let Some(name) = app.confirm_delete.clone() {
-                    match key.code {
-                        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-                            app.confirm_delete = None;
-                            app.do_delete(&name);
-                        }
-                        _ => app.confirm_delete = None,
-                    }
-                    app.tick();
-                    continue;
-                }
-
-                if app.filtering {
-                    match key.code {
-                        KeyCode::Enter | KeyCode::Esc => app.filtering = false,
-                        KeyCode::Backspace => {
-                            app.filter.pop();
-                            app.state.select(Some(0));
-                            app.clamp_selection();
-                        }
-                        KeyCode::Char(c) => {
-                            app.filter.push(c);
-                            app.state.select(Some(0));
-                            app.clamp_selection();
-                        }
-                        _ => {}
-                    }
+                // Modes, in priority order.
+                if app.palette.is_some() {
+                    handle_palette_key(app, key.code);
+                } else if app.exec_input.is_some() {
+                    handle_exec_key(terminal, app, key.code);
+                } else if app.form.is_some() {
+                    handle_form_key(app, key.code);
+                } else if app.confirm_delete.is_some() {
+                    handle_confirm_key(app, key.code);
+                } else if app.filtering {
+                    handle_filter_key(app, key.code);
                 } else {
-                    match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => break,
-                        KeyCode::Char('j') | KeyCode::Down => app.move_sel(1),
-                        KeyCode::Char('k') | KeyCode::Up => app.move_sel(-1),
-                        KeyCode::Char('r') | KeyCode::Enter => app.toggle_reveal(),
-                        KeyCode::Char('a') => app.open_add(),
-                        KeyCode::Char('e') => app.open_edit(),
-                        KeyCode::Char('d') => {
-                            if !app.locked {
-                                if let Some(i) = app.current() {
-                                    app.confirm_delete = Some(app.secrets[i].name.clone());
-                                }
-                            }
-                        }
-                        KeyCode::Char('l') => app.lock(),
-                        KeyCode::Char('/') => {
-                            app.filtering = true;
-                            app.filter.clear();
-                            app.state.select(Some(0));
-                        }
-                        KeyCode::Char('g') => app.refresh(),
-                        _ => {}
-                    }
+                    handle_browse_key(app, key.code);
+                }
+
+                if app.should_quit {
+                    break;
                 }
             }
         }
         app.tick();
     }
     Ok(())
+}
+
+fn handle_browse_key(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Char('q') | KeyCode::Esc => app.should_quit = true,
+        KeyCode::Char('j') | KeyCode::Down => match app.focus {
+            Focus::Secrets => app.move_sel(1),
+            Focus::Audit => app.scroll_audit(1),
+        },
+        KeyCode::Char('k') | KeyCode::Up => match app.focus {
+            Focus::Secrets => app.move_sel(-1),
+            Focus::Audit => app.scroll_audit(-1),
+        },
+        KeyCode::Char('r') | KeyCode::Enter => app.toggle_reveal(),
+        KeyCode::Char('c') => app.copy_selected(),
+        KeyCode::Char('e') => app.exec_input = Some(String::new()),
+        KeyCode::Char('a') => app.open_add(),
+        KeyCode::Char('d') => app.request_delete(),
+        KeyCode::Char('l') => app.lock(),
+        KeyCode::Char('/') => app.open_filter(),
+        KeyCode::Char(':') => app.palette = Some((String::new(), 0)),
+        KeyCode::Tab | KeyCode::BackTab => app.toggle_focus(),
+        KeyCode::Char('g') => app.refresh(),
+        _ => {}
+    }
+}
+
+fn handle_form_key(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Esc => app.form = None,
+        KeyCode::Enter => app.submit_form(),
+        KeyCode::Tab | KeyCode::Down => {
+            if let Some(f) = app.form.as_mut() {
+                f.idx = (f.idx + 1) % FIELD_LABELS.len();
+            }
+        }
+        KeyCode::BackTab | KeyCode::Up => {
+            if let Some(f) = app.form.as_mut() {
+                f.idx = (f.idx + FIELD_LABELS.len() - 1) % FIELD_LABELS.len();
+            }
+        }
+        KeyCode::Backspace => {
+            if let Some(f) = app.form.as_mut() {
+                f.fields[f.idx].pop();
+            }
+        }
+        KeyCode::Char(c) => {
+            if let Some(f) = app.form.as_mut() {
+                f.fields[f.idx].push(c);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn handle_confirm_key(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+            if let Some(name) = app.confirm_delete.take() {
+                app.do_delete(&name);
+            }
+        }
+        _ => app.confirm_delete = None,
+    }
+}
+
+fn handle_filter_key(app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Enter | KeyCode::Esc => app.filtering = false,
+        KeyCode::Backspace => {
+            app.filter.pop();
+            app.state.select(Some(0));
+            app.clamp_selection();
+        }
+        KeyCode::Char(c) => {
+            app.filter.push(c);
+            app.state.select(Some(0));
+            app.clamp_selection();
+        }
+        _ => {}
+    }
+}
+
+fn handle_palette_key(app: &mut App, code: KeyCode) {
+    let Some((query, idx)) = app.palette.clone() else { return };
+    let matches = App::palette_matches(&query);
+    match code {
+        KeyCode::Esc => app.palette = None,
+        KeyCode::Enter => {
+            app.palette = None;
+            if let Some(&ci) = matches.get(idx) {
+                app.run_command(COMMANDS[ci].0);
+            }
+        }
+        KeyCode::Down => {
+            let n = matches.len().max(1);
+            app.palette = Some((query, (idx + 1) % n));
+        }
+        KeyCode::Up => {
+            let n = matches.len().max(1);
+            app.palette = Some((query, (idx + n - 1) % n));
+        }
+        KeyCode::Backspace => {
+            let mut q = query;
+            q.pop();
+            app.palette = Some((q, 0));
+        }
+        KeyCode::Char(c) => {
+            let mut q = query;
+            q.push(c);
+            app.palette = Some((q, 0));
+        }
+        _ => {}
+    }
+}
+
+fn handle_exec_key(terminal: &mut ratatui::DefaultTerminal, app: &mut App, code: KeyCode) {
+    match code {
+        KeyCode::Esc => app.exec_input = None,
+        KeyCode::Backspace => {
+            if let Some(s) = app.exec_input.as_mut() {
+                s.pop();
+            }
+        }
+        KeyCode::Char(c) => {
+            if let Some(s) = app.exec_input.as_mut() {
+                s.push(c);
+            }
+        }
+        KeyCode::Enter => run_exec(terminal, app),
+        _ => {}
+    }
+}
+
+/// Suspend the TUI, run `sh -c <cmd>` with the selected secret injected into its
+/// environment, then resume. The value never touches the TUI's own screen.
+fn run_exec(terminal: &mut ratatui::DefaultTerminal, app: &mut App) {
+    let cmd = app.exec_input.take().unwrap_or_default();
+    if cmd.trim().is_empty() {
+        return;
+    }
+    if app.locked {
+        app.message = Some("vault is locked".into());
+        return;
+    }
+    let Some(i) = app.current() else { return };
+    let name = app.secrets[i].name.clone();
+    let (value, env, _) = match app.resolver.require(&name, &app.agent) {
+        Ok(t) => t,
+        Err(e) => {
+            app.message = Some(e.to_string());
+            return;
+        }
+    };
+    let var = env.unwrap_or_else(|| derive_env_name(&name));
+
+    ratatui::restore();
+    println!("\n\x1b[1m$ keep exec --scope {name} -- {cmd}\x1b[0m  (injected {var})\n");
+    let status = std::process::Command::new("sh").arg("-c").arg(&cmd).env(&var, &value).status();
+    match status {
+        Ok(s) => println!("\n[keep] command exited: {s}"),
+        Err(e) => println!("\n[keep] failed to run: {e}"),
+    }
+    println!("[keep] press Enter to return…");
+    let mut _l = String::new();
+    let _ = std::io::stdin().read_line(&mut _l);
+
+    *terminal = ratatui::init();
+    let _ = terminal.clear();
+    app.load_audit();
+    app.message = Some(format!("exec: injected {var} into child (not shown here)"));
+}
+
+fn osc52_copy(value: &str) {
+    let b64 = base64::engine::general_purpose::STANDARD.encode(value.as_bytes());
+    let seq = format!("\x1b]52;c;{b64}\x07");
+    let mut out = std::io::stdout();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
 }
 
 fn draw(f: &mut Frame, app: &App) {
@@ -435,11 +652,43 @@ fn draw(f: &mut Frame, app: &App) {
 
     draw_footer(f, app, root[2]);
 
-    if app.form.is_some() {
+    if app.palette.is_some() {
+        draw_palette(f, app);
+    } else if app.form.is_some() {
         draw_form(f, app);
     } else if let Some(name) = &app.confirm_delete {
         draw_confirm(f, name);
     }
+}
+
+fn draw_palette(f: &mut Frame, app: &App) {
+    let Some((query, idx)) = app.palette.as_ref() else { return };
+    let matches = App::palette_matches(query);
+    let area = centered(58, (matches.len() as u16 + 4).min(16), f.area());
+    f.render_widget(Clear, area);
+
+    let mut lines: Vec<Line> = vec![Line::from(vec![
+        Span::styled("  :", Style::new().fg(GREEN).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("{query}▏"), Style::new().fg(Color::White)),
+    ])];
+    for (row, &ci) in matches.iter().enumerate() {
+        let (name, desc) = COMMANDS[ci];
+        let on = row == *idx;
+        let name_style = Style::new().fg(if on { GREEN } else { Color::White }).add_modifier(Modifier::BOLD);
+        let marker = if on { "▌ " } else { "  " };
+        lines.push(Line::from(vec![
+            Span::styled(marker, Style::new().fg(GREEN)),
+            Span::styled(format!("{name:<9}"), name_style),
+            Span::styled(desc, Style::new().fg(DIM)),
+        ]));
+    }
+    let p = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::new().fg(GREEN))
+            .title(Span::styled(" command ", Style::new().fg(GREEN).add_modifier(Modifier::BOLD))),
+    );
+    f.render_widget(p, area);
 }
 
 fn draw_form(f: &mut Frame, app: &App) {
@@ -554,7 +803,7 @@ fn draw_secrets(f: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
     let list = List::new(items)
-        .block(block(&title, true))
+        .block(block(&title, app.focus == Focus::Secrets))
         .highlight_style(Style::new().fg(Color::White).bg(Color::Rgb(0x12, 0x1b, 0x24)).add_modifier(Modifier::BOLD))
         .highlight_symbol("▌ ");
     let mut st = app.state.clone();
@@ -584,7 +833,7 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
         let value_span = match &app.revealed {
             Some(v) if app.reveal_denied => Span::styled(v.clone(), Style::new().fg(RED)),
             Some(v) => Span::styled(v.clone(), Style::new().fg(WARN).add_modifier(Modifier::BOLD)),
-            None => Span::styled("•••••••••••••••   press r to reveal", Style::new().fg(DIM)),
+            None => Span::styled("•••••••••••••••   press ⏎ to reveal", Style::new().fg(DIM)),
         };
         lines.push(kv("value", value_span));
     } else {
@@ -598,6 +847,7 @@ fn draw_audit(f: &mut Frame, app: &App, area: Rect) {
     let items: Vec<ListItem> = app
         .audit
         .iter()
+        .skip(app.audit_scroll)
         .map(|a| {
             let res_col = match a.result.as_str() {
                 "granted" | "ok" => GREEN,
@@ -614,12 +864,20 @@ fn draw_audit(f: &mut Frame, app: &App, area: Rect) {
             ]))
         })
         .collect();
-    let list = List::new(items).block(block(" audit log · live ", false));
+    let list = List::new(items).block(block(" audit log · live ", app.focus == Focus::Audit));
     f.render_widget(list, area);
 }
 
 fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
-    let line = if let Some(m) = &app.message {
+    let line = if let Some(cmd) = &app.exec_input {
+        let i = app.current();
+        let name = i.map(|i| app.secrets[i].name.as_str()).unwrap_or("—");
+        Line::from(vec![
+            Span::styled(format!(" exec [{name}]: "), Style::new().fg(KEY)),
+            Span::styled(format!("{cmd}▏"), Style::new().fg(Color::White)),
+            Span::styled("   enter run · esc cancel", Style::new().fg(DIM)),
+        ])
+    } else if let Some(m) = &app.message {
         Line::from(Span::styled(format!(" {m}"), Style::new().fg(WARN)))
     } else if app.filtering {
         Line::from(vec![
@@ -629,9 +887,14 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         ])
     } else {
         let mut spans = Vec::new();
-        for (k, label) in [("↑↓", "move"), ("r", "reveal"), ("a", "add"), ("e", "edit"), ("d", "del"), ("l", "lock"), ("/", "filter"), ("q", "quit")] {
-            spans.push(Span::styled(format!("  {k} "), Style::new().fg(KEY)));
-            spans.push(Span::styled(format!("{label}"), Style::new().fg(DIM)));
+        let keys = [
+            ("↑↓/jk", "nav"), ("⏎", "reveal"), ("c", "copy"), ("e", "exec"),
+            ("a", "add"), ("d", "del"), ("l", "lock"), ("/", "filter"),
+            (":", "cmd"), ("tab", "pane"), ("q", "quit"),
+        ];
+        for (k, label) in keys {
+            spans.push(Span::styled(format!(" {k} "), Style::new().fg(KEY)));
+            spans.push(Span::styled(label, Style::new().fg(DIM)));
         }
         Line::from(spans)
     };
@@ -795,6 +1058,49 @@ mod tests {
         // Delete it.
         app.do_delete("npm");
         assert!(!app.secrets.iter().any(|s| s.name == "npm"), "delete failed: {:?}", app.message);
+
+        std::env::remove_var("KEEP_HOME");
+        std::env::remove_var("KEEP_PASSPHRASE");
+    }
+
+    #[test]
+    fn palette_copy_and_focus() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let paths = setup("palette");
+        let mut app = App::new(&paths).unwrap();
+
+        // Palette filters commands and runs them by name.
+        let m = App::palette_matches("ex");
+        assert!(m.iter().any(|&i| COMMANDS[i].0 == "exec"), "palette should match 'exec'");
+        app.run_command("add");
+        assert!(app.form.is_some(), "palette 'add' should open the form");
+        app.form = None;
+
+        // Copy pulls the value (scope '*') and reports success without showing it.
+        app.copy_selected();
+        assert!(app.message.as_deref().unwrap_or("").contains("copied"), "copy message: {:?}", app.message);
+
+        // Tab switches the active pane; j/k then scroll the audit log.
+        assert!(matches!(app.focus, Focus::Secrets));
+        app.toggle_focus();
+        assert!(matches!(app.focus, Focus::Audit));
+        app.scroll_audit(1); // must not panic even with a short log
+
+        // Snapshot of the command palette (gated).
+        if std::env::var("KEEP_TUI_SNAPSHOT").is_ok() {
+            app.palette = Some(("".to_string(), 0));
+            let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            term.draw(|f| draw(f, &app)).unwrap();
+            let buf = term.backend().buffer();
+            let area = *buf.area();
+            for y in 0..area.height {
+                let mut row = String::new();
+                for x in 0..area.width {
+                    row.push_str(buf[(x, y)].symbol());
+                }
+                eprintln!("{}", row.trim_end());
+            }
+        }
 
         std::env::remove_var("KEEP_HOME");
         std::env::remove_var("KEEP_PASSPHRASE");

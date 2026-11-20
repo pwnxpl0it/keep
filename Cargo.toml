@@ -23,6 +23,7 @@ toml = "0.8"
 anyhow = "1"
 thiserror = "2"
 ratatui = "0.29"   # terminal UI (`keep tui`); re-exports crossterm
+base64 = "0.22"    # OSC52 clipboard copy from the TUI
 # Template rendering for `keep render` (file-based credentials). clipboard/arboard
 # feature deliberately disabled: a secrets tool must not push secrets to the clipboard.
 spark = { git = "https://github.com/pwnxpl0it/spark", rev = "ec87921", default-features = false }
