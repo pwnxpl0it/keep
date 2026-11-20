@@ -130,20 +130,20 @@ keep tui
 
 A keyboard-driven dashboard: browse secrets, see each one's env var / hosts / scope,
 reveal (`⏎`), copy to clipboard (`c`, via OSC52), run a command with the secret injected
-(`e`), add (`a`), delete (`d`), lock (`l`), filter (`/`), a command palette (`:`), and
-`tab` to switch the active pane (secrets ↔ audit). The audit feed updates live. If a daemon
-is running it connects over the socket; otherwise it unlocks the vault directly (prompting
-once, before taking over the screen). Values stay masked until revealed, and reveals, copies
-and execs are recorded in the audit log.
+(`e`), add (`a`), edit (`E`), delete (`d`), lock (`l`), filter (`/`), and `tab` to switch the
+active pane (secrets ↔ audit). The audit feed updates live. If a daemon is running it connects
+over the socket; otherwise it unlocks the vault directly (prompting once, before taking over
+the screen). Values stay masked until revealed, and reveals, copies and execs are recorded in
+the audit log.
 
 `e` (exec) prompts for a command, then suspends the TUI and runs it with the selected
-secret in its environment — the value never appears on the TUI's screen. `edit` lives in the
-command palette (`:edit`); on edit, leaving the value blank keeps the existing one. Writes go
-through the daemon when it's running (it holds the passphrase, so no re-prompt); in a direct
-session the TUI re-encrypts the vault itself.
+secret in its environment — the value never appears on the TUI's screen. On edit (`E`),
+leaving the value blank keeps the existing one. Writes go through the daemon when it's running
+(it holds the passphrase, so no re-prompt); in a direct session the TUI re-encrypts the vault
+itself.
 
-Keys: `↑↓`/`jk` nav · `⏎` reveal · `c` copy · `e` exec · `a` add · `d` delete · `l` lock ·
-`/` filter · `:` command · `tab` pane · `q` quit.
+Keys: `↑↓`/`jk` nav · `⏎` reveal · `c` copy · `e` exec · `a` add · `E` edit · `d` delete ·
+`l` lock · `/` filter · `tab` pane · `q` quit.
 
 ## Commands
 

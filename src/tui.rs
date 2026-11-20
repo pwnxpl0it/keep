@@ -23,19 +23,6 @@ enum Focus {
     Audit,
 }
 
-/// Command palette entries (`:`), in display order.
-const COMMANDS: [(&str, &str); 9] = [
-    ("reveal", "show/hide the selected value"),
-    ("copy", "copy the value to the clipboard (OSC52)"),
-    ("exec", "run a command with the secret in its env"),
-    ("add", "add a new secret"),
-    ("edit", "edit the selected secret"),
-    ("delete", "remove the selected secret"),
-    ("lock", "drop the in-memory vault"),
-    ("filter", "filter the secret list"),
-    ("quit", "exit keep"),
-];
-
 /// Add/edit form state. `editing` holds the original name when editing.
 struct Form {
     editing: Option<String>,
@@ -97,7 +84,6 @@ struct App<'a> {
     form: Option<Form>,
     confirm_delete: Option<String>,
     exec_input: Option<String>,
-    palette: Option<(String, usize)>, // (query, selected index)
     focus: Focus,
     audit_scroll: usize,
     should_quit: bool,
@@ -131,7 +117,6 @@ impl<'a> App<'a> {
             form: None,
             confirm_delete: None,
             exec_input: None,
-            palette: None,
             focus: Focus::Secrets,
             audit_scroll: 0,
             should_quit: false,
@@ -356,31 +341,6 @@ impl<'a> App<'a> {
         self.audit_scroll = (cur + delta).clamp(0, max as i64) as usize;
     }
 
-    fn palette_matches(query: &str) -> Vec<usize> {
-        let q = query.to_lowercase();
-        COMMANDS
-            .iter()
-            .enumerate()
-            .filter(|(_, (name, _))| q.is_empty() || name.contains(&q))
-            .map(|(i, _)| i)
-            .collect()
-    }
-
-    /// Run a command-palette entry by name.
-    fn run_command(&mut self, cmd: &str) {
-        match cmd {
-            "reveal" => self.toggle_reveal(),
-            "copy" => self.copy_selected(),
-            "exec" => self.exec_input = Some(String::new()),
-            "add" => self.open_add(),
-            "edit" => self.open_edit(),
-            "delete" => self.request_delete(),
-            "lock" => self.lock(),
-            "filter" => self.open_filter(),
-            "quit" => self.should_quit = true,
-            _ => {}
-        }
-    }
 
     fn load_audit(&mut self) {
         let path = self.paths.audit_file();
@@ -435,9 +395,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<
                 app.message = None;
 
                 // Modes, in priority order.
-                if app.palette.is_some() {
-                    handle_palette_key(app, key.code);
-                } else if app.exec_input.is_some() {
+                if app.exec_input.is_some() {
                     handle_exec_key(terminal, app, key.code);
                 } else if app.form.is_some() {
                     handle_form_key(app, key.code);
@@ -474,10 +432,10 @@ fn handle_browse_key(app: &mut App, code: KeyCode) {
         KeyCode::Char('c') => app.copy_selected(),
         KeyCode::Char('e') => app.exec_input = Some(String::new()),
         KeyCode::Char('a') => app.open_add(),
+        KeyCode::Char('E') => app.open_edit(),
         KeyCode::Char('d') => app.request_delete(),
         KeyCode::Char('l') => app.lock(),
         KeyCode::Char('/') => app.open_filter(),
-        KeyCode::Char(':') => app.palette = Some((String::new(), 0)),
         KeyCode::Tab | KeyCode::BackTab => app.toggle_focus(),
         KeyCode::Char('g') => app.refresh(),
         _ => {}
@@ -535,39 +493,6 @@ fn handle_filter_key(app: &mut App, code: KeyCode) {
             app.filter.push(c);
             app.state.select(Some(0));
             app.clamp_selection();
-        }
-        _ => {}
-    }
-}
-
-fn handle_palette_key(app: &mut App, code: KeyCode) {
-    let Some((query, idx)) = app.palette.clone() else { return };
-    let matches = App::palette_matches(&query);
-    match code {
-        KeyCode::Esc => app.palette = None,
-        KeyCode::Enter => {
-            app.palette = None;
-            if let Some(&ci) = matches.get(idx) {
-                app.run_command(COMMANDS[ci].0);
-            }
-        }
-        KeyCode::Down => {
-            let n = matches.len().max(1);
-            app.palette = Some((query, (idx + 1) % n));
-        }
-        KeyCode::Up => {
-            let n = matches.len().max(1);
-            app.palette = Some((query, (idx + n - 1) % n));
-        }
-        KeyCode::Backspace => {
-            let mut q = query;
-            q.pop();
-            app.palette = Some((q, 0));
-        }
-        KeyCode::Char(c) => {
-            let mut q = query;
-            q.push(c);
-            app.palette = Some((q, 0));
         }
         _ => {}
     }
@@ -652,43 +577,11 @@ fn draw(f: &mut Frame, app: &App) {
 
     draw_footer(f, app, root[2]);
 
-    if app.palette.is_some() {
-        draw_palette(f, app);
-    } else if app.form.is_some() {
+    if app.form.is_some() {
         draw_form(f, app);
     } else if let Some(name) = &app.confirm_delete {
         draw_confirm(f, name);
     }
-}
-
-fn draw_palette(f: &mut Frame, app: &App) {
-    let Some((query, idx)) = app.palette.as_ref() else { return };
-    let matches = App::palette_matches(query);
-    let area = centered(58, (matches.len() as u16 + 4).min(16), f.area());
-    f.render_widget(Clear, area);
-
-    let mut lines: Vec<Line> = vec![Line::from(vec![
-        Span::styled("  :", Style::new().fg(GREEN).add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{query}▏"), Style::new().fg(Color::White)),
-    ])];
-    for (row, &ci) in matches.iter().enumerate() {
-        let (name, desc) = COMMANDS[ci];
-        let on = row == *idx;
-        let name_style = Style::new().fg(if on { GREEN } else { Color::White }).add_modifier(Modifier::BOLD);
-        let marker = if on { "▌ " } else { "  " };
-        lines.push(Line::from(vec![
-            Span::styled(marker, Style::new().fg(GREEN)),
-            Span::styled(format!("{name:<9}"), name_style),
-            Span::styled(desc, Style::new().fg(DIM)),
-        ]));
-    }
-    let p = Paragraph::new(lines).block(
-        Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::new().fg(GREEN))
-            .title(Span::styled(" command ", Style::new().fg(GREEN).add_modifier(Modifier::BOLD))),
-    );
-    f.render_widget(p, area);
 }
 
 fn draw_form(f: &mut Frame, app: &App) {
@@ -889,8 +782,8 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         let mut spans = Vec::new();
         let keys = [
             ("↑↓/jk", "nav"), ("⏎", "reveal"), ("c", "copy"), ("e", "exec"),
-            ("a", "add"), ("d", "del"), ("l", "lock"), ("/", "filter"),
-            (":", "cmd"), ("tab", "pane"), ("q", "quit"),
+            ("a", "add"), ("E", "edit"), ("d", "del"), ("l", "lock"),
+            ("/", "filter"), ("tab", "pane"), ("q", "quit"),
         ];
         for (k, label) in keys {
             spans.push(Span::styled(format!(" {k} "), Style::new().fg(KEY)));
@@ -1064,43 +957,25 @@ mod tests {
     }
 
     #[test]
-    fn palette_copy_and_focus() {
+    fn copy_edit_key_and_focus() {
         let _g = ENV_LOCK.lock().unwrap();
-        let paths = setup("palette");
+        let paths = setup("copyfocus");
         let mut app = App::new(&paths).unwrap();
-
-        // Palette filters commands and runs them by name.
-        let m = App::palette_matches("ex");
-        assert!(m.iter().any(|&i| COMMANDS[i].0 == "exec"), "palette should match 'exec'");
-        app.run_command("add");
-        assert!(app.form.is_some(), "palette 'add' should open the form");
-        app.form = None;
 
         // Copy pulls the value (scope '*') and reports success without showing it.
         app.copy_selected();
         assert!(app.message.as_deref().unwrap_or("").contains("copied"), "copy message: {:?}", app.message);
+
+        // The edit key opens the edit form for the selection.
+        app.open_edit();
+        assert!(app.form.as_ref().and_then(|f| f.editing.clone()).is_some(), "edit should open with an original name");
+        app.form = None;
 
         // Tab switches the active pane; j/k then scroll the audit log.
         assert!(matches!(app.focus, Focus::Secrets));
         app.toggle_focus();
         assert!(matches!(app.focus, Focus::Audit));
         app.scroll_audit(1); // must not panic even with a short log
-
-        // Snapshot of the command palette (gated).
-        if std::env::var("KEEP_TUI_SNAPSHOT").is_ok() {
-            app.palette = Some(("".to_string(), 0));
-            let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
-            term.draw(|f| draw(f, &app)).unwrap();
-            let buf = term.backend().buffer();
-            let area = *buf.area();
-            for y in 0..area.height {
-                let mut row = String::new();
-                for x in 0..area.width {
-                    row.push_str(buf[(x, y)].symbol());
-                }
-                eprintln!("{}", row.trim_end());
-            }
-        }
 
         std::env::remove_var("KEEP_HOME");
         std::env::remove_var("KEEP_PASSPHRASE");
