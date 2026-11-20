@@ -1,0 +1,378 @@
+//! Subcommand implementations.
+
+use crate::audit::{self, AuditEntry};
+use crate::client;
+use crate::config::Paths;
+use crate::protocol::{Request, Response};
+use crate::resolve::{GetOutcome, Resolver};
+use crate::vault::{self, derive_env_name, Secret, Vault};
+use anyhow::{bail, Context, Result};
+use std::io::{IsTerminal, Read, Write};
+
+/// Resolve the effective agent identity for a request.
+pub fn agent_name(explicit: Option<String>) -> String {
+    explicit
+        .or_else(|| std::env::var("KEEP_AGENT").ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "cli".to_string())
+}
+
+pub fn init(paths: &Paths) -> Result<()> {
+    paths.ensure_dirs()?;
+    let vault_path = paths.vault_file();
+    if vault_path.exists() {
+        bail!("vault already exists at {}", vault_path.display());
+    }
+    let pass = vault::obtain_passphrase(true)?;
+    let vault = Vault::new();
+    vault.save(&vault_path, &pass)?;
+    println!("Initialized empty vault at {}", vault_path.display());
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add(
+    paths: &Paths,
+    name: String,
+    env: Option<String>,
+    hosts: Vec<String>,
+    allow: Vec<String>,
+    desc: Option<String>,
+) -> Result<()> {
+    let vault_path = paths.vault_file();
+    if !vault_path.exists() {
+        bail!("no vault found — run `keep init` first");
+    }
+    let pass = vault::obtain_passphrase(false)?;
+    let mut vault = Vault::load(&vault_path, &pass)?;
+
+    let value = read_secret_value()?;
+    if value.is_empty() {
+        bail!("empty secret value");
+    }
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let allowed_agents = if allow.is_empty() {
+        vec!["*".to_string()]
+    } else {
+        allow
+    };
+    let created = vault.secrets.get(&name).and_then(|s| s.created.clone());
+    let existed = vault.secrets.contains_key(&name);
+    vault.secrets.insert(
+        name.clone(),
+        Secret {
+            value,
+            env,
+            allowed_agents,
+            hosts,
+            description: desc,
+            created: Some(created.unwrap_or_else(|| now.clone())),
+            updated: Some(now),
+        },
+    );
+    vault.save(&vault_path, &pass)?;
+    let _ = audit::append(
+        &paths.audit_file(),
+        &AuditEntry::new("cli", if existed { "update" } else { "add" }, "ok").secret(&name),
+    );
+    println!("{} secret '{}'", if existed { "Updated" } else { "Added" }, name);
+    Ok(())
+}
+
+/// Read a secret value from stdin (if piped) or a no-echo prompt.
+fn read_secret_value() -> Result<String> {
+    if std::io::stdin().is_terminal() {
+        let v = rpassword::prompt_password("Secret value: ").context("reading secret value")?;
+        Ok(v)
+    } else {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf).context("reading secret from stdin")?;
+        // Trim a single trailing newline but preserve interior content.
+        Ok(buf.strip_suffix('\n').map(|s| s.to_string()).unwrap_or(buf))
+    }
+}
+
+pub fn get(paths: &Paths, name: String, agent: Option<String>) -> Result<()> {
+    let agent = agent_name(agent);
+    let resolver = Resolver::new(paths)?;
+    match resolver.get(&name, &agent)? {
+        GetOutcome::Value { value, .. } => {
+            if std::io::stdout().is_terminal() {
+                eprintln!("keep: warning — printing a secret to a terminal; prefer `keep exec`.");
+            }
+            let mut out = std::io::stdout();
+            out.write_all(value.as_bytes())?;
+            // No trailing newline when piped keeps the value exact; add one for TTY.
+            if std::io::stdout().is_terminal() {
+                out.write_all(b"\n")?;
+            }
+            out.flush()?;
+            Ok(())
+        }
+        GetOutcome::Denied(reason) => bail!("access denied: {reason}"),
+        GetOutcome::NotFound => bail!("secret '{name}' not found"),
+    }
+}
+
+pub fn list(paths: &Paths) -> Result<()> {
+    let resolver = Resolver::new(paths)?;
+    let secrets = resolver.list()?;
+    if secrets.is_empty() {
+        println!("(no secrets)");
+        return Ok(());
+    }
+    println!("{:<20} {:<18} {:<16} {}", "NAME", "ENV", "AGENTS", "HOSTS");
+    for s in secrets {
+        let env = s.env.clone().unwrap_or_else(|| derive_env_name(&s.name));
+        println!(
+            "{:<20} {:<18} {:<16} {}",
+            s.name,
+            env,
+            s.allowed_agents.join(","),
+            s.hosts.join(",")
+        );
+    }
+    Ok(())
+}
+
+pub fn rm(paths: &Paths, name: String) -> Result<()> {
+    let vault_path = paths.vault_file();
+    if !vault_path.exists() {
+        bail!("no vault found — run `keep init` first");
+    }
+    let pass = vault::obtain_passphrase(false)?;
+    let mut vault = Vault::load(&vault_path, &pass)?;
+    if vault.secrets.remove(&name).is_none() {
+        bail!("secret '{name}' not found");
+    }
+    vault.save(&vault_path, &pass)?;
+    let _ = audit::append(&paths.audit_file(), &AuditEntry::new("cli", "rm", "ok").secret(&name));
+    println!("Removed '{name}'");
+    Ok(())
+}
+
+pub fn exec(
+    paths: &Paths,
+    agent: Option<String>,
+    scope: Vec<String>,
+    cmd: Vec<String>,
+) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    if cmd.is_empty() {
+        bail!("no command given; usage: keep exec --scope NAME -- CMD [ARGS...]");
+    }
+    if scope.is_empty() {
+        bail!("specify which secrets to inject with --scope NAME[,NAME...]");
+    }
+    let agent = agent_name(agent);
+    let resolver = Resolver::new(paths)?;
+
+    let mut command = std::process::Command::new(&cmd[0]);
+    command.args(&cmd[1..]);
+    for name in &scope {
+        let (value, env, _hosts) = resolver.require(name, &agent)?;
+        let var = env.unwrap_or_else(|| derive_env_name(name));
+        command.env(var, value);
+    }
+    // execvp: replaces this process image, so no plaintext copies linger here.
+    let err = command.exec();
+    Err(err).with_context(|| format!("failed to exec '{}'", cmd[0]))
+}
+
+pub fn env(paths: &Paths, names: Vec<String>, agent: Option<String>) -> Result<()> {
+    if names.is_empty() {
+        bail!("specify one or more secret names");
+    }
+    let agent = agent_name(agent);
+    let resolver = Resolver::new(paths)?;
+    eprintln!("keep: note — `eval \"$(keep env ...)\"` loads secrets into your whole shell; prefer `keep exec` for agents.");
+    let mut out = String::new();
+    for name in &names {
+        let (value, env, _hosts) = resolver.require(name, &agent)?;
+        let var = env.unwrap_or_else(|| derive_env_name(name));
+        out.push_str(&format!("export {}='{}'\n", var, shell_single_quote(&value)));
+    }
+    print!("{out}");
+    Ok(())
+}
+
+/// Escape a value for safe inclusion inside single quotes in POSIX shells.
+fn shell_single_quote(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
+pub fn git_credential(paths: &Paths, action: String) -> Result<()> {
+    match action.as_str() {
+        "get" => {}
+        "store" | "erase" => return Ok(()), // keep does not accept writes from git
+        other => bail!("unknown git-credential action '{other}'"),
+    }
+    // Parse git's key=value lines from stdin.
+    let mut input = String::new();
+    std::io::stdin().read_to_string(&mut input)?;
+    let mut host = None;
+    let mut protocol = None;
+    for line in input.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k {
+                "host" => host = Some(v.to_string()),
+                "protocol" => protocol = Some(v.to_string()),
+                _ => {}
+            }
+        }
+    }
+    let Some(host) = host else {
+        return Ok(()); // nothing to match; let git try other helpers
+    };
+    let _ = protocol;
+
+    let resolver = Resolver::new(paths)?;
+    let secrets = resolver.list()?;
+    // Match a secret whose hosts list contains the host, else one named == host.
+    let name = secrets
+        .iter()
+        .find(|m| m.hosts.iter().any(|h| h == &host))
+        .map(|m| m.name.clone())
+        .or_else(|| secrets.iter().find(|m| m.name == host).map(|m| m.name.clone()));
+    let Some(name) = name else {
+        return Ok(()); // no match; git falls back
+    };
+
+    match resolver.get(&name, "git")? {
+        GetOutcome::Value { value, .. } => {
+            let mut out = std::io::stdout();
+            writeln!(out, "username=x-access-token")?;
+            writeln!(out, "password={value}")?;
+            out.flush()?;
+        }
+        _ => {} // denied/not found: stay silent, git falls back
+    }
+    Ok(())
+}
+
+/// Render a template file, filling `{{$name}}` / `{{$ENV_NAME}}` placeholders from
+/// the vault. Secrets are supplied to spark's in-memory renderer; the clipboard
+/// output target is compiled out. Writes to `--out` (0600) or stdout.
+pub fn render(
+    paths: &Paths,
+    template: std::path::PathBuf,
+    scope: Vec<String>,
+    agent: Option<String>,
+    out: Option<std::path::PathBuf>,
+    _stdout: bool,
+) -> Result<()> {
+    if scope.is_empty() {
+        bail!("specify which secrets the template needs with --scope NAME[,NAME...]");
+    }
+    let agent = agent_name(agent);
+    let resolver = Resolver::new(paths)?;
+
+    let raw = std::fs::read_to_string(&template)
+        .with_context(|| format!("reading template {}", template.display()))?;
+
+    let mut ctx = spark::Context::new()
+        .non_interactive()
+        .on_missing(spark::MissingPolicy::Error);
+    for name in &scope {
+        let (value, env, _hosts) = resolver.require(name, &agent)?;
+        let var = env.unwrap_or_else(|| derive_env_name(name));
+        ctx = ctx.with_var(name, value.clone()).with_var(var, value);
+    }
+
+    let tmpl = spark::Template {
+        info: None,
+        options: None,
+        files: Some(vec![spark::File::create("keep-render", raw)]),
+    };
+    let rendered = tmpl
+        .render(&ctx)
+        .map_err(|e| anyhow::anyhow!("render failed (unknown placeholder or template error): {e}"))?;
+    let content = rendered
+        .into_iter()
+        .next()
+        .map(|f| f.content)
+        .unwrap_or_default();
+
+    match out {
+        Some(path) => {
+            vault::write_private_atomic(&path, content.as_bytes())?;
+            let _ = audit::append(
+                &paths.audit_file(),
+                &AuditEntry::new(&agent, "render", "ok").detail(path.display().to_string()),
+            );
+            eprintln!("keep: wrote rendered output to {} (0600)", path.display());
+        }
+        None => {
+            print!("{content}");
+            std::io::stdout().flush().ok();
+        }
+    }
+    Ok(())
+}
+
+pub fn audit_view(paths: &Paths, tail: Option<usize>) -> Result<()> {
+    let path = paths.audit_file();
+    if !path.exists() {
+        println!("(no audit log yet)");
+        return Ok(());
+    }
+    let content = std::fs::read_to_string(&path)?;
+    let lines: Vec<&str> = content.lines().collect();
+    let start = tail.map(|n| lines.len().saturating_sub(n)).unwrap_or(0);
+    for line in &lines[start..] {
+        match serde_json::from_str::<serde_json::Value>(line) {
+            Ok(v) => {
+                let g = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("-").to_string();
+                let pid = v.get("pid").and_then(|x| x.as_i64()).map(|p| p.to_string()).unwrap_or("-".into());
+                println!(
+                    "{}  {:<10} pid={:<7} {:<8} {:<16} {}",
+                    g("ts"),
+                    g("agent"),
+                    pid,
+                    g("action"),
+                    g("secret"),
+                    g("result"),
+                );
+            }
+            Err(_) => println!("{line}"),
+        }
+    }
+    Ok(())
+}
+
+pub fn lock(paths: &Paths) -> Result<()> {
+    match client::query(&paths.socket_file(), &Request::Lock).ok().flatten() {
+        Some(Response::Ok) => {
+            println!("Vault locked (daemon in-memory vault dropped).");
+            Ok(())
+        }
+        None => {
+            println!("No daemon running; nothing to lock.");
+            Ok(())
+        }
+        other => bail!("unexpected daemon response: {other:?}"),
+    }
+}
+
+pub fn status(paths: &Paths) -> Result<()> {
+    match client::query(&paths.socket_file(), &Request::Status).ok().flatten() {
+        Some(Response::Status { unlocked, count }) => {
+            println!(
+                "daemon: running\nstate:  {}\nsecrets: {}",
+                if unlocked { "unlocked" } else { "locked" },
+                count
+            );
+            Ok(())
+        }
+        None => {
+            let v = paths.vault_file();
+            println!(
+                "daemon: not running\nvault:  {}",
+                if v.exists() { "present (locked)" } else { "absent (run `keep init`)" }
+            );
+            Ok(())
+        }
+        other => bail!("unexpected daemon response: {other:?}"),
+    }
+}

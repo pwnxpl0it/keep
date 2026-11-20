@@ -1,0 +1,146 @@
+//! End-to-end tests driving the compiled `keep` binary in direct (no-daemon) mode.
+
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+struct Env {
+    dir: tempfile::TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        Env { dir: tempfile::tempdir().unwrap() }
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_keep"));
+        c.env("KEEP_HOME", self.dir.path())
+            .env("KEEP_PASSPHRASE", "test-pass-123")
+            .env_remove("GITHUB_TOKEN");
+        c
+    }
+
+    /// Run with optional stdin; return (success, stdout, stderr).
+    fn run(&self, args: &[&str], stdin: Option<&str>) -> (bool, String, String) {
+        let mut cmd = self.cmd();
+        cmd.args(args);
+        cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        if let Some(s) = stdin {
+            child.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).to_string(),
+            String::from_utf8_lossy(&out.stderr).to_string(),
+        )
+    }
+}
+
+fn init_with_github(env: &Env) {
+    assert!(env.run(&["init"], None).0, "init failed");
+    let (ok, _, err) = env.run(
+        &["add", "github", "--env", "GITHUB_TOKEN", "--host", "github.com", "--allow", "claude,git"],
+        Some("ghp_TESTVALUE"),
+    );
+    assert!(ok, "add failed: {err}");
+}
+
+#[test]
+fn init_add_get_roundtrip_exact_value() {
+    let env = Env::new();
+    init_with_github(&env);
+    let (ok, out, _) = env.run(&["get", "github", "--as", "claude"], None);
+    assert!(ok);
+    // Piped output must be the exact value with no trailing newline.
+    assert_eq!(out, "ghp_TESTVALUE");
+}
+
+#[test]
+fn list_never_prints_value() {
+    let env = Env::new();
+    init_with_github(&env);
+    let (ok, out, _) = env.run(&["list"], None);
+    assert!(ok);
+    assert!(out.contains("github"));
+    assert!(!out.contains("ghp_TESTVALUE"), "list leaked the secret value");
+}
+
+#[test]
+fn scoping_denies_unlisted_agent() {
+    let env = Env::new();
+    init_with_github(&env);
+    let (ok, _, err) = env.run(&["get", "github", "--as", "intruder"], None);
+    assert!(!ok);
+    assert!(err.contains("denied"), "expected denial, got: {err}");
+}
+
+#[test]
+fn exec_injects_env_into_child() {
+    let env = Env::new();
+    init_with_github(&env);
+    let (ok, out, err) = env.run(
+        &["exec", "--as", "claude", "--scope", "github", "--", "printenv", "GITHUB_TOKEN"],
+        None,
+    );
+    assert!(ok, "exec failed: {err}");
+    assert_eq!(out.trim(), "ghp_TESTVALUE");
+}
+
+#[test]
+fn wrong_passphrase_fails() {
+    let env = Env::new();
+    init_with_github(&env);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_keep"));
+    cmd.env("KEEP_HOME", env.dir.path())
+        .env("KEEP_PASSPHRASE", "WRONG")
+        .args(["get", "github", "--as", "claude"]);
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success(), "wrong passphrase should fail");
+}
+
+#[test]
+fn rm_removes_secret() {
+    let env = Env::new();
+    init_with_github(&env);
+    assert!(env.run(&["rm", "github"], None).0);
+    let (ok, _, _) = env.run(&["get", "github", "--as", "claude"], None);
+    assert!(!ok, "get should fail after rm");
+}
+
+#[test]
+fn render_fills_from_vault_and_fails_on_missing() {
+    let env = Env::new();
+    init_with_github(&env);
+    let tmpl = env.dir.path().join("t.tmpl");
+    std::fs::write(&tmpl, "token={{$github}}\n").unwrap();
+    let (ok, out, err) = env.run(
+        &["render", tmpl.to_str().unwrap(), "--scope", "github", "--as", "claude"],
+        None,
+    );
+    assert!(ok, "render failed: {err}");
+    assert_eq!(out, "token=ghp_TESTVALUE\n");
+
+    std::fs::write(&tmpl, "x={{$nope}}\n").unwrap();
+    let (ok2, _, _) = env.run(
+        &["render", tmpl.to_str().unwrap(), "--scope", "github", "--as", "claude"],
+        None,
+    );
+    assert!(!ok2, "render should fail on unknown placeholder");
+}
+
+#[test]
+fn audit_records_access() {
+    let env = Env::new();
+    init_with_github(&env);
+    env.run(&["get", "github", "--as", "claude"], None);
+    env.run(&["get", "github", "--as", "intruder"], None);
+    let (ok, out, _) = env.run(&["audit"], None);
+    assert!(ok);
+    assert!(out.contains("granted"), "audit missing granted entry: {out}");
+    assert!(out.contains("denied"), "audit missing denied entry: {out}");
+    // Audit must never contain the secret value.
+    assert!(!out.contains("ghp_TESTVALUE"), "audit leaked secret value");
+}

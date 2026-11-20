@@ -1,0 +1,259 @@
+//! The broker daemon: holds the unlocked vault in memory and serves the socket.
+
+use crate::audit::{self, AuditEntry};
+use crate::config::Paths;
+use crate::policy;
+use crate::protocol::{Request, Response, SecretMeta};
+use crate::vault::{self, Vault};
+use anyhow::{Context, Result};
+use age::secrecy::SecretString;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+struct State {
+    vault: Option<Vault>,
+    passphrase: Option<SecretString>,
+    loaded_mtime: Option<SystemTime>,
+    last_access: Instant,
+    ttl: Duration,
+    vault_path: PathBuf,
+    audit_path: PathBuf,
+}
+
+impl State {
+    /// Re-lock if idle past the TTL. Returns true if currently unlocked.
+    fn enforce_ttl(&mut self) -> bool {
+        if self.vault.is_some() && self.last_access.elapsed() > self.ttl {
+            self.lock();
+            eprintln!("keep: vault re-locked after {}s idle", self.ttl.as_secs());
+        }
+        self.vault.is_some()
+    }
+
+    fn lock(&mut self) {
+        self.vault = None;
+        self.passphrase = None; // SecretString zeroizes on drop
+        self.loaded_mtime = None;
+    }
+
+    /// Reload the vault from disk if the file changed (and we still hold the passphrase).
+    fn reload_if_changed(&mut self) -> Result<()> {
+        let (Some(pass), true) = (self.passphrase.as_ref(), self.vault.is_some()) else {
+            return Ok(());
+        };
+        let mtime = std::fs::metadata(&self.vault_path).and_then(|m| m.modified()).ok();
+        if mtime != self.loaded_mtime {
+            let v = Vault::load(&self.vault_path, pass)
+                .context("reloading changed vault")?;
+            self.vault = Some(v);
+            self.loaded_mtime = mtime;
+        }
+        Ok(())
+    }
+}
+
+pub fn run(paths: &Paths, ttl_secs: u64, _foreground: bool) -> Result<()> {
+    paths.ensure_dirs()?;
+    let vault_path = paths.vault_file();
+    if !vault_path.exists() {
+        anyhow::bail!("no vault found at {} — run `keep init` first", vault_path.display());
+    }
+    let passphrase = vault::obtain_passphrase(false)?;
+    let vault = Vault::load(&vault_path, &passphrase).context("unlocking vault")?;
+    let loaded_mtime = std::fs::metadata(&vault_path).and_then(|m| m.modified()).ok();
+
+    let socket_path = paths.socket_file();
+    // Clear a stale socket from a previous run.
+    if socket_path.exists() {
+        std::fs::remove_file(&socket_path).ok();
+    }
+    let listener = UnixListener::bind(&socket_path)
+        .with_context(|| format!("binding socket {}", socket_path.display()))?;
+    set_socket_private(&socket_path)?;
+
+    let state = Arc::new(Mutex::new(State {
+        vault: Some(vault),
+        passphrase: Some(passphrase),
+        loaded_mtime,
+        last_access: Instant::now(),
+        ttl: Duration::from_secs(ttl_secs),
+        vault_path,
+        audit_path: paths.audit_file(),
+    }));
+    let own_uid = nix::unistd::getuid().as_raw();
+
+    eprintln!(
+        "keep daemon listening on {} (idle re-lock: {}s)",
+        socket_path.display(),
+        ttl_secs
+    );
+
+    for conn in listener.incoming() {
+        let stream = match conn {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("keep: accept error: {e}");
+                continue;
+            }
+        };
+        let state = Arc::clone(&state);
+        std::thread::spawn(move || {
+            if let Err(e) = handle_conn(stream, state, own_uid) {
+                eprintln!("keep: connection error: {e}");
+            }
+        });
+    }
+    Ok(())
+}
+
+fn handle_conn(stream: UnixStream, state: Arc<Mutex<State>>, own_uid: u32) -> Result<()> {
+    let (peer_uid, peer_pid) = peer_cred(&stream)?;
+    // Reject connections from a different user outright.
+    if peer_uid != own_uid {
+        let st = state.lock().unwrap();
+        let _ = audit::append(
+            &st.audit_path,
+            &AuditEntry::new("unknown", "connect", "denied")
+                .pid(peer_pid)
+                .detail(format!("peer uid {peer_uid} != {own_uid}")),
+        );
+        drop(st);
+        write_response(&stream, &Response::Denied { reason: "uid mismatch".into() })?;
+        return Ok(());
+    }
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    if line.trim().is_empty() {
+        return Ok(());
+    }
+    let req: Request = match serde_json::from_str(line.trim()) {
+        Ok(r) => r,
+        Err(e) => {
+            write_response(&stream, &Response::Error { message: format!("bad request: {e}") })?;
+            return Ok(());
+        }
+    };
+
+    let resp = dispatch(req, &state, peer_pid);
+    write_response(&stream, &resp)?;
+    Ok(())
+}
+
+fn dispatch(req: Request, state: &Arc<Mutex<State>>, peer_pid: Option<i32>) -> Response {
+    let mut st = state.lock().unwrap();
+
+    // Ping/Status/Lock are always answerable.
+    match &req {
+        Request::Ping => return Response::Pong,
+        Request::Lock => {
+            st.lock();
+            return Response::Ok;
+        }
+        Request::Status => {
+            let unlocked = st.enforce_ttl();
+            let count = st.vault.as_ref().map(|v| v.secrets.len()).unwrap_or(0);
+            return Response::Status { unlocked, count };
+        }
+        _ => {}
+    }
+
+    if !st.enforce_ttl() {
+        return Response::Locked;
+    }
+    if let Err(e) = st.reload_if_changed() {
+        return Response::Error { message: e.to_string() };
+    }
+    st.last_access = Instant::now();
+    let audit_path = st.audit_path.clone();
+
+    match req {
+        Request::Get { name, agent } => {
+            let secret = st.vault.as_ref().and_then(|v| v.secrets.get(&name)).cloned();
+            match secret {
+                None => {
+                    let _ = audit::append(
+                        &audit_path,
+                        &AuditEntry::new(&agent, "get", "not_found").pid(peer_pid).secret(&name),
+                    );
+                    Response::NotFound
+                }
+                Some(s) if !policy::is_allowed(&s, &agent) => {
+                    let _ = audit::append(
+                        &audit_path,
+                        &AuditEntry::new(&agent, "get", "denied").pid(peer_pid).secret(&name),
+                    );
+                    Response::Denied { reason: format!("agent '{agent}' not permitted") }
+                }
+                Some(s) => {
+                    let _ = audit::append(
+                        &audit_path,
+                        &AuditEntry::new(&agent, "get", "granted").pid(peer_pid).secret(&name),
+                    );
+                    let env = Some(s.env_name(&name));
+                    Response::Secret { value: s.value, env, hosts: s.hosts }
+                }
+            }
+        }
+        Request::List => {
+            let secrets = st
+                .vault
+                .as_ref()
+                .map(|v| {
+                    v.secrets
+                        .iter()
+                        .map(|(name, s)| SecretMeta {
+                            name: name.clone(),
+                            env: s.env.clone(),
+                            allowed_agents: s.allowed_agents.clone(),
+                            hosts: s.hosts.clone(),
+                            description: s.description.clone(),
+                            updated: s.updated.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Response::List { secrets }
+        }
+        _ => unreachable!("handled above"),
+    }
+}
+
+fn write_response(stream: &UnixStream, resp: &Response) -> Result<()> {
+    let mut w = stream.try_clone()?;
+    let line = serde_json::to_string(resp)?;
+    w.write_all(line.as_bytes())?;
+    w.write_all(b"\n")?;
+    w.flush().ok();
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn peer_cred(stream: &UnixStream) -> Result<(u32, Option<i32>)> {
+    use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+    let cred = getsockopt(stream, PeerCredentials).context("reading SO_PEERCRED")?;
+    Ok((cred.uid(), Some(cred.pid())))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_cred(_stream: &UnixStream) -> Result<(u32, Option<i32>)> {
+    // Fallback: assume same user (socket perms still gate cross-user access).
+    Ok((nix::unistd::getuid().as_raw(), None))
+}
+
+#[cfg(unix)]
+fn set_socket_private(path: &std::path::Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .context("setting 0600 on socket")?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_socket_private(_path: &std::path::Path) -> Result<()> {
+    Ok(())
+}

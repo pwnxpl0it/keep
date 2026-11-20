@@ -1,0 +1,159 @@
+# keep
+
+A local credential broker for AI agents. Store secrets (GitHub tokens, API keys) once
+in an **age-encrypted vault**, and let agents request them on demand — with **per-agent
+scoping** and an **append-only audit log** of who asked for what.
+
+> *A keep is a stronghold.*
+
+## Threat model — read this first
+
+`keep` is honest about what a local broker can and cannot do.
+
+**What it does NOT protect against.** On a single-user machine, any process running as
+your user can ultimately do anything `keep` can do — read the socket, run `keep get`, or
+read the daemon's memory. There is **no cryptographic way** to stop a malicious
+*same-user* process from requesting a token. Agent identity (`--as <name>`) is therefore
+**advisory**, not enforced. `keep` does not promise to defend one of your own agents from
+another.
+
+**What it genuinely buys you:**
+
+- **Encryption at rest** — secrets live in one age-encrypted vault, not scattered across
+  plaintext dotfiles, shell rc files, and agent configs.
+- **No plaintext sprawl** — `keep exec` injects a secret into a single child process's
+  environment; it never lands in your interactive shell, history, or on disk.
+- **Scoping** — each secret declares which agents may read it, bounding the blast radius
+  of a *misconfigured* (not malicious) agent.
+- **Audit** — every access (granted, denied, not-found) is logged with timestamp, agent,
+  pid, secret name, and result. Values are never logged.
+- **Cross-user & at-rest-theft defense** — the socket is `0600` and peer UID is checked
+  (`SO_PEERCRED`); the vault file is `0600` and useless without the passphrase.
+
+## Install
+
+```sh
+cargo install --path .
+# or
+cargo build --release && cp target/release/keep ~/.local/bin/
+```
+
+## Quick start
+
+```sh
+keep init                                   # create the vault, set a master passphrase
+printf '%s' ghp_xxx | keep add github \
+    --env GITHUB_TOKEN --host github.com --allow claude,ci
+keep list                                   # names + metadata only, never values
+```
+
+## How a secret reaches a process
+
+Environment variables flow **parent → child only** — a child can never set a variable in
+its parent shell. So `keep get` can only print; it cannot populate a var in your shell.
+
+| Command | Effect | Notes |
+|---|---|---|
+| `keep get github` | prints the value to stdout | `export GITHUB_TOKEN=$(keep get github)` puts it in *your* shell |
+| `eval "$(keep env github)"` | loads into the **whole current shell** | convenient but leaky — avoid for agents |
+| `keep exec -- <cmd>` | injects into **only the spawned child** | **recommended for agents** |
+
+```sh
+# Recommended: scoped, ephemeral injection into one process
+keep exec --as claude --scope github -- claude
+keep exec --as ci --scope github,npm -- ./deploy.sh
+```
+
+## File-based credentials (`keep render`)
+
+Many tools read secrets from config *files*, not env vars (`~/.npmrc`, `~/.aws/credentials`,
+`~/.netrc`, `~/.pgpass`, kubeconfig …). `keep render` fills a template from the vault using
+the [spark](https://github.com/pwnxpl0it/spark) engine — so the secret never sits in a
+plaintext `.env`/config source.
+
+```sh
+# templates/npmrc.tmpl:  //registry.npmjs.org/:_authToken={{$npm}}
+keep render templates/npmrc.tmpl --scope npm --as ci --out ~/.npmrc   # written 0600
+keep render templates/npmrc.tmpl --scope npm --stdout                 # or to stdout
+```
+
+Placeholders resolve by the secret's name (`{{$npm}}`) or its env name (`{{$NPM_TOKEN}}`).
+An unknown placeholder fails loudly. The clipboard output target is compiled out.
+
+## Git credential helper
+
+```sh
+git config --global credential.https://github.com.helper '!keep git-credential'
+```
+
+`git`/`gh` then pull the token transparently, matched by host. The secret must allow the
+`git` agent (`--allow git`, or leave `--allow` unset for `*`).
+
+## Daemon (optional)
+
+Run a background daemon so you unlock once; it holds the vault in memory and serves the
+socket, re-locking after an idle TTL. Commands auto-detect it; without it they prompt for
+the passphrase directly.
+
+```sh
+keep daemon --ttl 900        # unlock once; re-lock after 15 min idle
+keep status                  # running / unlocked / secret count
+keep lock                    # drop the in-memory vault now
+```
+
+### systemd user unit
+
+`~/.config/systemd/user/keep.service`:
+
+```ini
+[Unit]
+Description=keep credential broker
+
+[Service]
+# Passphrase via an askpass helper or a protected environment file you control.
+ExecStart=%h/.local/bin/keep daemon --ttl 900
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+```sh
+systemctl --user enable --now keep.service
+```
+
+## Commands
+
+| Command | Purpose |
+|---|---|
+| `keep init` | create the encrypted vault |
+| `keep add <name> [--env E] [--host H]... [--allow a,b] [--desc ...]` | add/update a secret (value from stdin or no-echo prompt) |
+| `keep get <name> [--as agent]` | print a value to stdout |
+| `keep list` | list names + metadata (never values) |
+| `keep rm <name>` | remove a secret |
+| `keep exec [--as a] --scope n,m -- <cmd>` | run a command with secrets in the child env only |
+| `keep env <names...> [--as a]` | print `export VAR=...` lines (whole-shell load) |
+| `keep render <tmpl> --scope n [--as a] [--out f \| --stdout]` | fill a template from the vault |
+| `keep git-credential <get\|store\|erase>` | git credential helper protocol |
+| `keep daemon [--ttl secs]` | run the broker daemon |
+| `keep lock` / `keep status` | drop in-memory vault / show state |
+| `keep audit [--tail N]` | view the audit log |
+
+## Paths
+
+| | |
+|---|---|
+| Vault | `~/.local/share/keep/vault.age` (0600) |
+| Audit log | `~/.local/share/keep/audit.log` (0600, JSONL) |
+| Socket | `$XDG_RUNTIME_DIR/keep.sock` (0600) |
+
+Set `KEEP_HOME` to relocate everything (tests/sandboxes). `KEEP_PASSPHRASE` and
+`KEEP_AGENT` override the passphrase prompt and default agent name (handy for automation;
+mind that env vars are readable by same-user processes).
+
+## Development
+
+```sh
+cargo test     # unit (policy) + end-to-end CLI tests
+cargo build
+```
