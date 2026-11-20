@@ -122,6 +122,20 @@ WantedBy=default.target
 systemctl --user enable --now keep.service
 ```
 
+## Terminal dashboard (`keep tui`)
+
+```sh
+keep tui
+```
+
+A keyboard-driven dashboard: browse secrets, see each one's env var / hosts / scope,
+reveal a value on demand (`r`), lock the vault (`l`), filter (`/`), and watch the audit
+feed update live. If a daemon is running it connects over the socket; otherwise it unlocks
+the vault directly (prompting once, before taking over the screen). Values stay masked until
+revealed, and every reveal is recorded in the audit log. Add/edit/remove stay on the CLI.
+
+Keys: `↑↓`/`jk` move · `r`/`⏎` reveal · `l` lock · `/` filter · `g` refresh · `q` quit.
+
 ## Commands
 
 | Command | Purpose |
@@ -138,6 +152,7 @@ systemctl --user enable --now keep.service
 | `keep daemon [--ttl secs]` | run the broker daemon |
 | `keep lock` / `keep status` | drop in-memory vault / show state |
 | `keep audit [--tail N]` | view the audit log |
+| `keep tui` | terminal dashboard (browse, reveal, lock, live audit) |
 
 ## Paths
 

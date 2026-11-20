@@ -45,6 +45,11 @@ impl<'a> Resolver<'a> {
         Ok(Self { paths, backend: Backend::Direct(v) })
     }
 
+    /// True when backed by a running, unlocked daemon (vs. a direct in-process unlock).
+    pub fn is_daemon(&self) -> bool {
+        matches!(self.backend, Backend::Daemon)
+    }
+
     pub fn get(&self, name: &str, agent: &str) -> Result<GetOutcome> {
         match &self.backend {
             Backend::Daemon => {
