@@ -1,16 +1,44 @@
-//! `keep tui` — a terminal dashboard for the vault: browse secrets, reveal values,
-//! watch the live audit feed, and lock. Read/ops focused; add/edit/remove stay on the CLI.
+//! `keep tui` — a terminal dashboard for the vault: browse, add, edit, delete, reveal
+//! values, watch the live audit feed, and lock.
 
 use crate::client;
 use crate::config::Paths;
 use crate::protocol::{Request, SecretMeta};
-use crate::resolve::{GetOutcome, Resolver};
+use crate::resolve::{GetOutcome, PutSpec, Resolver};
 use crate::vault::derive_env_name;
 use anyhow::Result;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::prelude::*;
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use std::time::{Duration, Instant};
+
+const FIELD_LABELS: [&str; 5] = ["name", "env", "hosts", "allow", "value"];
+
+/// Add/edit form state. `editing` holds the original name when editing.
+struct Form {
+    editing: Option<String>,
+    fields: [String; 5],
+    idx: usize,
+}
+
+impl Form {
+    fn blank() -> Self {
+        Form { editing: None, fields: Default::default(), idx: 0 }
+    }
+    fn from_meta(m: &SecretMeta) -> Self {
+        Form {
+            editing: Some(m.name.clone()),
+            fields: [
+                m.name.clone(),
+                m.env.clone().unwrap_or_else(|| derive_env_name(&m.name)),
+                m.hosts.join(", "),
+                m.allowed_agents.join(", "),
+                String::new(),
+            ],
+            idx: 0,
+        }
+    }
+}
 
 // --- palette (matches the mockup: green=trust, red=locked/denied, amber=revealed) ---
 const GREEN: Color = Color::Rgb(0x3f, 0xb9, 0x50);
@@ -44,6 +72,8 @@ struct App<'a> {
     message: Option<String>,
     audit: Vec<AuditLine>,
     last_tick: Instant,
+    form: Option<Form>,
+    confirm_delete: Option<String>,
 }
 
 impl<'a> App<'a> {
@@ -71,6 +101,8 @@ impl<'a> App<'a> {
             message: None,
             audit: Vec::new(),
             last_tick: Instant::now(),
+            form: None,
+            confirm_delete: None,
         };
         app.load_audit();
         Ok(app)
@@ -156,6 +188,93 @@ impl<'a> App<'a> {
         }
     }
 
+    fn refresh(&mut self) {
+        self.secrets = self.resolver.list().unwrap_or_default();
+        self.clamp_selection();
+        self.load_audit();
+    }
+
+    fn select_by_name(&mut self, name: &str) {
+        if let Some(pos) = self.filtered().iter().position(|&i| self.secrets[i].name == name) {
+            self.state.select(Some(pos));
+        }
+    }
+
+    fn open_add(&mut self) {
+        if self.locked {
+            self.message = Some("unlock first".into());
+            return;
+        }
+        self.form = Some(Form::blank());
+    }
+
+    fn open_edit(&mut self) {
+        if self.locked {
+            self.message = Some("unlock first".into());
+            return;
+        }
+        if let Some(i) = self.current() {
+            self.form = Some(Form::from_meta(&self.secrets[i]));
+        }
+    }
+
+    /// Validate the open form and persist. Returns to browse on success.
+    fn submit_form(&mut self) {
+        let Some(form) = self.form.as_ref() else { return };
+        let name = form.fields[0].trim().to_string();
+        if name.is_empty() {
+            self.message = Some("name is required".into());
+            return;
+        }
+        let env = nonempty(&form.fields[1]);
+        let hosts = split_commas(&form.fields[2]);
+        let allow = split_commas(&form.fields[3]);
+        let raw_value = form.fields[4].clone();
+        let editing = form.editing.clone();
+        let value = if raw_value.is_empty() {
+            if editing.is_some() {
+                None // keep existing
+            } else {
+                self.message = Some("value is required for a new secret".into());
+                return;
+            }
+        } else {
+            Some(raw_value)
+        };
+
+        // A rename removes the old entry first.
+        if let Some(old) = &editing {
+            if old != &name {
+                if let Err(e) = self.resolver.remove(&self.agent, old) {
+                    self.message = Some(e.to_string());
+                    return;
+                }
+            }
+        }
+        let spec = PutSpec { name: name.clone(), value, env, hosts, allow, desc: None };
+        match self.resolver.put(&self.agent, spec) {
+            Ok(()) => {
+                self.form = None;
+                self.revealed = None;
+                self.refresh();
+                self.select_by_name(&name);
+                self.message = Some(format!("saved '{name}'"));
+            }
+            Err(e) => self.message = Some(e.to_string()),
+        }
+    }
+
+    fn do_delete(&mut self, name: &str) {
+        match self.resolver.remove(&self.agent, name) {
+            Ok(()) => {
+                self.revealed = None;
+                self.refresh();
+                self.message = Some(format!("removed '{name}'"));
+            }
+            Err(e) => self.message = Some(e.to_string()),
+        }
+    }
+
     fn load_audit(&mut self) {
         let path = self.paths.audit_file();
         let Ok(content) = std::fs::read_to_string(&path) else {
@@ -209,6 +328,52 @@ fn event_loop<B: Backend>(
                 if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                     break;
                 }
+                app.message = None;
+
+                // --- add/edit form has priority ---
+                if app.form.is_some() {
+                    match key.code {
+                        KeyCode::Esc => app.form = None,
+                        KeyCode::Enter => app.submit_form(),
+                        KeyCode::Tab | KeyCode::Down => {
+                            if let Some(f) = app.form.as_mut() {
+                                f.idx = (f.idx + 1) % FIELD_LABELS.len();
+                            }
+                        }
+                        KeyCode::BackTab | KeyCode::Up => {
+                            if let Some(f) = app.form.as_mut() {
+                                f.idx = (f.idx + FIELD_LABELS.len() - 1) % FIELD_LABELS.len();
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            if let Some(f) = app.form.as_mut() {
+                                f.fields[f.idx].pop();
+                            }
+                        }
+                        KeyCode::Char(c) => {
+                            if let Some(f) = app.form.as_mut() {
+                                f.fields[f.idx].push(c);
+                            }
+                        }
+                        _ => {}
+                    }
+                    app.tick();
+                    continue;
+                }
+
+                // --- delete confirmation ---
+                if let Some(name) = app.confirm_delete.clone() {
+                    match key.code {
+                        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                            app.confirm_delete = None;
+                            app.do_delete(&name);
+                        }
+                        _ => app.confirm_delete = None,
+                    }
+                    app.tick();
+                    continue;
+                }
+
                 if app.filtering {
                     match key.code {
                         KeyCode::Enter | KeyCode::Esc => app.filtering = false,
@@ -230,17 +395,22 @@ fn event_loop<B: Backend>(
                         KeyCode::Char('j') | KeyCode::Down => app.move_sel(1),
                         KeyCode::Char('k') | KeyCode::Up => app.move_sel(-1),
                         KeyCode::Char('r') | KeyCode::Enter => app.toggle_reveal(),
+                        KeyCode::Char('a') => app.open_add(),
+                        KeyCode::Char('e') => app.open_edit(),
+                        KeyCode::Char('d') => {
+                            if !app.locked {
+                                if let Some(i) = app.current() {
+                                    app.confirm_delete = Some(app.secrets[i].name.clone());
+                                }
+                            }
+                        }
                         KeyCode::Char('l') => app.lock(),
                         KeyCode::Char('/') => {
                             app.filtering = true;
                             app.filter.clear();
                             app.state.select(Some(0));
                         }
-                        KeyCode::Char('g') => {
-                            app.secrets = app.resolver.list().unwrap_or_default();
-                            app.clamp_selection();
-                            app.load_audit();
-                        }
+                        KeyCode::Char('g') => app.refresh(),
                         _ => {}
                     }
                 }
@@ -264,6 +434,93 @@ fn draw(f: &mut Frame, app: &App) {
     draw_audit(f, app, right[1]);
 
     draw_footer(f, app, root[2]);
+
+    if app.form.is_some() {
+        draw_form(f, app);
+    } else if let Some(name) = &app.confirm_delete {
+        draw_confirm(f, name);
+    }
+}
+
+fn draw_form(f: &mut Frame, app: &App) {
+    let Some(form) = app.form.as_ref() else { return };
+    let title = match &form.editing {
+        Some(n) => format!(" edit · {n} "),
+        None => " add secret ".to_string(),
+    };
+    let area = centered(60, 15, f.area());
+    f.render_widget(Clear, area);
+
+    let mut lines: Vec<Line> = vec![Line::raw("")];
+    for (i, label) in FIELD_LABELS.iter().enumerate() {
+        let active = i == form.idx;
+        let raw = &form.fields[i];
+        let shown = if i == 4 {
+            // value field: mask what's typed; note "unchanged" on edit when empty
+            if raw.is_empty() {
+                if form.editing.is_some() { "(unchanged)".to_string() } else { String::new() }
+            } else {
+                "•".repeat(raw.chars().count())
+            }
+        } else {
+            raw.clone()
+        };
+        let cursor = if active { "▏" } else { "" };
+        let label_style = Style::new().fg(if active { GREEN } else { KEY });
+        let val_style = if i == 4 && raw.is_empty() && form.editing.is_some() {
+            Style::new().fg(DIM)
+        } else {
+            Style::new().fg(Color::White)
+        };
+        lines.push(Line::from(vec![
+            Span::styled(format!("  {:<7} ", label), label_style),
+            Span::styled(format!("{shown}{cursor}"), val_style),
+        ]));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "  Tab/↑↓ field   Enter save   Esc cancel",
+        Style::new().fg(DIM),
+    )));
+
+    let p = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::new().fg(GREEN))
+            .title(Span::styled(title, Style::new().fg(GREEN).add_modifier(Modifier::BOLD))),
+    );
+    f.render_widget(p, area);
+}
+
+fn draw_confirm(f: &mut Frame, name: &str) {
+    let area = centered(44, 7, f.area());
+    f.render_widget(Clear, area);
+    let lines = vec![
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("  delete ", Style::new().fg(Color::White)),
+            Span::styled(format!("'{name}'"), Style::new().fg(RED).add_modifier(Modifier::BOLD)),
+            Span::styled("?", Style::new().fg(Color::White)),
+        ]),
+        Line::raw(""),
+        Line::from(Span::styled("  y confirm   ·   n / esc cancel", Style::new().fg(DIM))),
+    ];
+    let p = Paragraph::new(lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::new().fg(RED))
+            .title(Span::styled(" confirm ", Style::new().fg(RED).add_modifier(Modifier::BOLD))),
+    );
+    f.render_widget(p, area);
+}
+
+/// A centered rectangle `w` columns by `h` rows (clamped to the area).
+fn centered(w: u16, h: u16, area: Rect) -> Rect {
+    let w = w.min(area.width);
+    let h = h.min(area.height);
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    Rect { x, y, width: w, height: h }
 }
 
 fn draw_title(f: &mut Frame, app: &App, area: Rect) {
@@ -372,7 +629,7 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         ])
     } else {
         let mut spans = Vec::new();
-        for (k, label) in [("↑↓/jk", "move"), ("r", "reveal"), ("l", "lock"), ("/", "filter"), ("g", "refresh"), ("q", "quit")] {
+        for (k, label) in [("↑↓", "move"), ("r", "reveal"), ("a", "add"), ("e", "edit"), ("d", "del"), ("l", "lock"), ("/", "filter"), ("q", "quit")] {
             spans.push(Span::styled(format!("  {k} "), Style::new().fg(KEY)));
             spans.push(Span::styled(format!("{label}"), Style::new().fg(DIM)));
         }
@@ -394,6 +651,15 @@ fn kv<'a>(k: &'a str, v: Span<'a>) -> Line<'a> {
     Line::from(vec![Span::styled(format!("{k:<9}"), Style::new().fg(KEY)), v])
 }
 
+fn nonempty(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() { None } else { Some(t.to_string()) }
+}
+
+fn split_commas(s: &str) -> Vec<String> {
+    s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect()
+}
+
 fn trunc(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
@@ -407,14 +673,17 @@ mod tests {
     use super::*;
     use crate::vault::{Secret, Vault};
     use ratatui::backend::TestBackend;
+    use std::sync::Mutex;
 
-    #[test]
-    fn renders_a_frame_headless() {
-        let dir = std::env::temp_dir().join(format!("keep-tui-{}", std::process::id()));
+    // These tests mutate process-global env (KEEP_HOME/KEEP_PASSPHRASE); serialize them.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Set KEEP_HOME to a fresh dir, seed a vault with one `github` secret, return paths.
+    fn setup(tag: &str) -> Paths {
+        let dir = std::env::temp_dir().join(format!("keep-tui-{}-{}", std::process::id(), tag));
         let _ = std::fs::remove_dir_all(&dir);
         std::env::set_var("KEEP_HOME", &dir);
         std::env::set_var("KEEP_PASSPHRASE", "pw");
-
         let paths = Paths::resolve().unwrap();
         paths.ensure_dirs().unwrap();
         let pass = crate::vault::obtain_passphrase(false).unwrap();
@@ -432,6 +701,13 @@ mod tests {
             },
         );
         v.save(&paths.vault_file(), &pass).unwrap();
+        paths
+    }
+
+    #[test]
+    fn renders_a_frame_headless() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let paths = setup("render");
 
         let app = App::new(&paths).unwrap();
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
@@ -465,6 +741,62 @@ mod tests {
 
         std::env::remove_var("KEEP_HOME");
         std::env::remove_var("KEEP_PASSPHRASE");
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_edit_delete_direct_mode() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let paths = setup("writes");
+        let mut app = App::new(&paths).unwrap();
+        assert_eq!(app.secrets.len(), 1);
+
+        // Add a new secret through the form.
+        app.open_add();
+        {
+            let form = app.form.as_mut().unwrap();
+            form.fields[0] = "npm".into();
+            form.fields[1] = "NPM_TOKEN".into();
+            form.fields[4] = "npm_abc".into();
+            form.idx = 4;
+        }
+        if std::env::var("KEEP_TUI_SNAPSHOT").is_ok() {
+            let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+            term.draw(|f| draw(f, &app)).unwrap();
+            let buf = term.backend().buffer();
+            let area = *buf.area();
+            for y in 0..area.height {
+                let mut row = String::new();
+                for x in 0..area.width {
+                    row.push_str(buf[(x, y)].symbol());
+                }
+                eprintln!("{}", row.trim_end());
+            }
+        }
+        app.submit_form();
+        assert!(app.form.is_none(), "form should close on success: {:?}", app.message);
+        assert!(app.secrets.iter().any(|s| s.name == "npm"), "add failed: {:?}", app.message);
+
+        // Edit it: change the env var, leave the value blank (kept).
+        app.select_by_name("npm");
+        app.open_edit();
+        {
+            let form = app.form.as_mut().unwrap();
+            form.fields[1] = "NPM_AUTH".into();
+        }
+        app.submit_form();
+        let npm = app.secrets.iter().find(|s| s.name == "npm").expect("npm gone after edit");
+        assert_eq!(npm.env.as_deref(), Some("NPM_AUTH"));
+
+        // Value was preserved across the edit (verify via a fresh direct read).
+        let r = Resolver::new(&paths).unwrap();
+        let (val, _, _) = r.require("npm", "tui").unwrap();
+        assert_eq!(val, "npm_abc");
+
+        // Delete it.
+        app.do_delete("npm");
+        assert!(!app.secrets.iter().any(|s| s.name == "npm"), "delete failed: {:?}", app.message);
+
+        std::env::remove_var("KEEP_HOME");
+        std::env::remove_var("KEEP_PASSPHRASE");
     }
 }

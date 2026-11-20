@@ -163,6 +163,6 @@ pub fn obtain_passphrase(confirm: bool) -> Result<SecretString> {
 }
 
 /// Re-wrap a passphrase into a fresh `SecretString` (age APIs consume by value).
-fn clone_secret(s: &SecretString) -> SecretString {
+pub(crate) fn clone_secret(s: &SecretString) -> SecretString {
     SecretString::from(s.expose_secret().to_string())
 }

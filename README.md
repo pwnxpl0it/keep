@@ -129,12 +129,17 @@ keep tui
 ```
 
 A keyboard-driven dashboard: browse secrets, see each one's env var / hosts / scope,
-reveal a value on demand (`r`), lock the vault (`l`), filter (`/`), and watch the audit
-feed update live. If a daemon is running it connects over the socket; otherwise it unlocks
-the vault directly (prompting once, before taking over the screen). Values stay masked until
-revealed, and every reveal is recorded in the audit log. Add/edit/remove stay on the CLI.
+reveal a value on demand (`r`), add (`a`), edit (`e`), delete (`d`), lock (`l`), filter
+(`/`), and watch the audit feed update live. If a daemon is running it connects over the
+socket; otherwise it unlocks the vault directly (prompting once, before taking over the
+screen). Values stay masked until revealed, and every reveal is recorded in the audit log.
 
-Keys: `↑↓`/`jk` move · `r`/`⏎` reveal · `l` lock · `/` filter · `g` refresh · `q` quit.
+Writes go through the daemon when it's running (it holds the passphrase, so no re-prompt);
+in a direct session the TUI re-encrypts the vault itself. On edit, leaving the value blank
+keeps the existing one.
+
+Keys: `↑↓`/`jk` move · `r`/`⏎` reveal · `a` add · `e` edit · `d` delete · `l` lock ·
+`/` filter · `g` refresh · `q` quit.
 
 ## Commands
 
