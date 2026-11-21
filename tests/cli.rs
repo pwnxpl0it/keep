@@ -159,6 +159,28 @@ fn agents_block_is_generated_and_idempotent() {
 }
 
 #[test]
+fn agents_preserves_file_mode_and_leaves_no_temp() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    init_with_github(&env);
+    let doc = env.dir.path().join("AGENTS.md");
+    std::fs::write(&doc, "# Doc\n").unwrap();
+    std::fs::set_permissions(&doc, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let (ok, _, err) = env.run(&["agents", "--out", doc.to_str().unwrap(), "--as", "claude"], None);
+    assert!(ok, "agents failed: {err}");
+
+    // The managed write keeps the document's normal (0644) mode — not the vault's 0600.
+    let mode = std::fs::metadata(&doc).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644, "agents changed the document's permissions to {mode:o}");
+
+    // The atomic temp file must not be left behind next to the target.
+    assert!(!env.dir.path().join("AGENTS.md.keep-tmp").exists(), "temp file leaked");
+    let body = std::fs::read_to_string(&doc).unwrap();
+    assert!(body.contains("# Doc") && body.contains("<!-- keep:managed:start -->"));
+}
+
+#[test]
 fn audit_records_access() {
     let env = Env::new();
     init_with_github(&env);
