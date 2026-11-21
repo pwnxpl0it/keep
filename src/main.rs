@@ -85,6 +85,21 @@ enum Cmd {
         #[arg(long)]
         stdout: bool,
     },
+    /// Generate/update the agent instruction block in CLAUDE.md / AGENTS.md.
+    Agents {
+        /// Write/update the managed block in this file (default: stdout).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Print to stdout even when --out is given.
+        #[arg(long)]
+        stdout: bool,
+        /// Custom spark template for the block (overrides the built-in default).
+        #[arg(long)]
+        template: Option<PathBuf>,
+        /// Agent name the block addresses (default: $KEEP_AGENT or "cli").
+        #[arg(long = "as")]
+        agent: Option<String>,
+    },
     /// Git credential helper protocol (configure as credential.helper).
     GitCredential { action: String },
     /// Run the broker daemon (holds the unlocked vault in memory).
@@ -129,6 +144,9 @@ fn run() -> Result<()> {
         Cmd::Env { names, agent } => commands::env(&paths, names, agent),
         Cmd::Render { template, scope, agent, out, stdout } => {
             commands::render(&paths, template, scope, agent, out, stdout)
+        }
+        Cmd::Agents { out, stdout, template, agent } => {
+            commands::agents(&paths, out, stdout, template, agent)
         }
         Cmd::GitCredential { action } => commands::git_credential(&paths, action),
         Cmd::Daemon { ttl, foreground } => daemon::run(&paths, ttl, foreground),
