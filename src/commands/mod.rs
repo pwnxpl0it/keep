@@ -404,7 +404,8 @@ pub fn agents(
     match to_file {
         Some(path) => {
             let existing = std::fs::read_to_string(path).ok();
-            let merged = splice_managed(existing, &block);
+            let merged = splice_managed(existing, &block)
+                .with_context(|| format!("updating {}", path.display()))?;
             write_atomic(path, merged.as_bytes())
                 .with_context(|| format!("writing {}", path.display()))?;
             eprintln!("keep: updated the managed block in {}", path.display());
@@ -416,21 +417,43 @@ pub fn agents(
     Ok(())
 }
 
-/// Insert `block` into `existing` between the managed markers: replace the region if
-/// present, append it otherwise, or create a fresh document when there is no file.
-fn splice_managed(existing: Option<String>, block: &str) -> String {
-    match existing {
-        Some(text) => {
-            if let (Some(s), Some(e)) = (text.find(MARK_START), text.find(MARK_END)) {
-                if e >= s {
-                    let end = e + MARK_END.len();
-                    return format!("{}{}{}", &text[..s], block, &text[end..]);
-                }
-            }
+/// Insert `block` into `existing` between the managed markers: replace the region if a
+/// well-formed marker pair is present, append it when neither marker is present, or create
+/// a fresh document when there is no file.
+///
+/// If the markers are malformed — only one of the pair, more than one start, or the end
+/// before the start — this errors instead of appending. Appending in that case would leave
+/// a second, unbalanced block in the file, so re-runs would keep piling up blocks; refusing
+/// lets the user fix the markers by hand once rather than silently corrupting the region.
+fn splice_managed(existing: Option<String>, block: &str) -> Result<String> {
+    let text = match existing {
+        Some(t) => t,
+        None => return Ok(format!("{block}\n")),
+    };
+
+    let starts = text.matches(MARK_START).count();
+    let ends = text.matches(MARK_END).count();
+    match (starts, ends) {
+        (0, 0) => {
             let sep = if text.ends_with('\n') { "\n" } else { "\n\n" };
-            format!("{text}{sep}{block}\n")
+            Ok(format!("{text}{sep}{block}\n"))
         }
-        None => format!("{block}\n"),
+        (1, 1) => {
+            let s = text.find(MARK_START).unwrap();
+            let e = text.find(MARK_END).unwrap();
+            if e < s {
+                bail!(
+                    "managed markers are out of order ({MARK_END} appears before {MARK_START}); \
+                     fix them by hand, or remove both to regenerate the block"
+                );
+            }
+            let end = e + MARK_END.len();
+            Ok(format!("{}{}{}", &text[..s], block, &text[end..]))
+        }
+        _ => bail!(
+            "found {starts} `{MARK_START}` and {ends} `{MARK_END}` marker(s); expected a single \
+             matched pair. Fix the markers by hand, or remove them to regenerate the block"
+        ),
     }
 }
 
@@ -549,5 +572,58 @@ pub fn status(paths: &Paths) -> Result<()> {
             Ok(())
         }
         other => bail!("unexpected daemon response: {other:?}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BLOCK: &str = "<!-- keep:managed:start -->\nhi\n<!-- keep:managed:end -->";
+
+    #[test]
+    fn no_file_creates_fresh() {
+        let out = splice_managed(None, BLOCK).unwrap();
+        assert_eq!(out, format!("{BLOCK}\n"));
+    }
+
+    #[test]
+    fn no_markers_appends_and_keeps_content() {
+        let out = splice_managed(Some("# Doc\n".into()), BLOCK).unwrap();
+        assert!(out.starts_with("# Doc\n"));
+        assert_eq!(out.matches(MARK_START).count(), 1);
+    }
+
+    #[test]
+    fn matched_pair_replaces_in_place() {
+        let existing = format!("before\n{BLOCK}\nafter\n");
+        let new = "<!-- keep:managed:start -->\nNEW\n<!-- keep:managed:end -->";
+        let out = splice_managed(Some(existing), new).unwrap();
+        assert!(out.contains("before\n") && out.contains("\nafter\n"));
+        assert!(out.contains("NEW") && !out.contains("hi"));
+        assert_eq!(out.matches(MARK_START).count(), 1);
+    }
+
+    #[test]
+    fn lone_start_marker_errors() {
+        let out = splice_managed(Some("x\n<!-- keep:managed:start -->\n".into()), BLOCK);
+        assert!(out.is_err(), "unbalanced markers should error, not append");
+    }
+
+    #[test]
+    fn lone_end_marker_errors() {
+        assert!(splice_managed(Some("<!-- keep:managed:end -->\n".into()), BLOCK).is_err());
+    }
+
+    #[test]
+    fn duplicate_start_markers_error() {
+        let existing = format!("{BLOCK}\n{BLOCK}\n");
+        assert!(splice_managed(Some(existing), BLOCK).is_err());
+    }
+
+    #[test]
+    fn reversed_markers_error() {
+        let existing = "<!-- keep:managed:end -->\nmiddle\n<!-- keep:managed:start -->\n";
+        assert!(splice_managed(Some(existing.into()), BLOCK).is_err());
     }
 }
