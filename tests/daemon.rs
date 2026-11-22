@@ -1,5 +1,6 @@
-//! Daemon tests for the `Unlock` op (which the TUI's `l`-to-unlock uses): a locked daemon
-//! re-unlocks with the right passphrase and refuses the wrong one.
+//! Daemon integration tests: the `Unlock` op (used by the TUI's `l`-to-unlock), and the
+//! idle TTL re-locking the in-memory vault on its own — without waiting for a request —
+//! while `status` still reports a real count once locked.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -11,6 +12,7 @@ fn bin() -> Command {
     Command::new(env!("CARGO_BIN_EXE_keep"))
 }
 
+/// `init` + add one secret, in direct mode.
 fn setup_vault(dir: &Path) {
     let run = |args: &[&str], stdin: Option<&str>| {
         let mut c = bin();
@@ -27,29 +29,29 @@ fn setup_vault(dir: &Path) {
     run(&["add", "demo", "--env", "DEMO"], Some("value"));
 }
 
-/// Start the daemon and return (child, socket path) once it's listening.
-fn start_daemon(dir: &Path) -> (Child, std::path::PathBuf) {
+/// Start the daemon in the foreground, capturing stdout+stderr to a log file. Returns the
+/// child, the socket path (parsed from the "listening on" line), and the log path.
+fn start_daemon(dir: &Path, ttl: u64) -> (Child, std::path::PathBuf, std::path::PathBuf) {
     let log_path = dir.join("daemon.log");
     let log = std::fs::File::create(&log_path).unwrap();
     let log_err = log.try_clone().unwrap();
     let child = bin()
         .env("KEEP_HOME", dir)
         .env("KEEP_PASSPHRASE", "pw")
-        .args(["daemon", "--ttl", "900", "--foreground"])
+        .args(["daemon", "--ttl", &ttl.to_string(), "--foreground"])
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err))
         .spawn()
         .unwrap();
 
-    // Wait for the "listening on <path>" line and parse the socket path from it.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        if let Ok(log) = std::fs::read_to_string(&log_path) {
-            if let Some(idx) = log.find("listening on ") {
-                let rest = &log[idx + "listening on ".len()..];
-                let path = rest.split_whitespace().next().unwrap().to_string();
-                return (child, std::path::PathBuf::from(path));
+        if let Ok(contents) = std::fs::read_to_string(&log_path) {
+            if let Some(idx) = contents.find("listening on ") {
+                let rest = &contents[idx + "listening on ".len()..];
+                let sock = rest.split_whitespace().next().unwrap().to_string();
+                return (child, std::path::PathBuf::from(sock), log_path);
             }
         }
         assert!(Instant::now() < deadline, "daemon never started listening");
@@ -74,11 +76,22 @@ fn unlocked(sock: &Path) -> bool {
     send(sock, r#"{"op":"status"}"#).contains("\"unlocked\":true")
 }
 
+fn status_cli(dir: &Path) -> String {
+    let out = bin()
+        .env("KEEP_HOME", dir)
+        .env_remove("KEEP_PASSPHRASE")
+        .args(["status"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).to_string()
+}
+
 #[test]
 fn daemon_unlock_roundtrip() {
     let dir = tempfile::tempdir().unwrap();
     setup_vault(dir.path());
-    let (mut child, sock) = start_daemon(dir.path());
+    let (mut child, sock, _log) = start_daemon(dir.path(), 900);
 
     assert!(unlocked(&sock), "daemon should start unlocked");
 
@@ -97,4 +110,43 @@ fn daemon_unlock_roundtrip() {
 
     child.kill().ok();
     child.wait().ok();
+}
+
+#[test]
+fn vault_relocks_on_its_own_while_idle() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_vault(dir.path());
+    let (mut child, _sock, log_path) = start_daemon(dir.path(), 1);
+
+    // Let it bind the socket, then stay completely idle past the TTL — send NO requests.
+    std::thread::sleep(Duration::from_millis(500));
+    std::thread::sleep(Duration::from_secs(3));
+
+    // With a proactive reaper the vault re-locks on the timer; the log records it even
+    // though nothing ever contacted the socket. (Before the fix this line only appeared
+    // after the next request.)
+    let log = std::fs::read_to_string(&log_path).unwrap();
+    child.kill().ok();
+    child.wait().ok();
+    assert!(
+        log.contains("re-locked"),
+        "daemon did not re-lock while idle (no proactive TTL):\n{log}"
+    );
+}
+
+#[test]
+fn status_reports_count_even_when_locked() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_vault(dir.path());
+    let (mut child, _sock, _log) = start_daemon(dir.path(), 1);
+    std::thread::sleep(Duration::from_millis(500));
+
+    // Wait for the idle re-lock, then query.
+    std::thread::sleep(Duration::from_secs(3));
+    let s = status_cli(dir.path());
+    child.kill().ok();
+    child.wait().ok();
+
+    assert!(s.contains("locked"), "expected locked after idle:\n{s}");
+    assert!(s.contains("secrets: 1"), "count should persist while locked:\n{s}");
 }

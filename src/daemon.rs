@@ -21,6 +21,9 @@ struct State {
     ttl: Duration,
     vault_path: PathBuf,
     audit_path: PathBuf,
+    /// Last-known secret count. Non-sensitive, so it survives re-lock — lets `status`
+    /// report a real count instead of 0 while the vault is locked.
+    secret_count: usize,
 }
 
 impl State {
@@ -48,6 +51,7 @@ impl State {
         if mtime != self.loaded_mtime {
             let v = Vault::load(&self.vault_path, pass)
                 .context("reloading changed vault")?;
+            self.secret_count = v.secrets.len();
             self.vault = Some(v);
             self.loaded_mtime = mtime;
         }
@@ -74,6 +78,7 @@ pub fn run(paths: &Paths, ttl_secs: u64, _foreground: bool) -> Result<()> {
         .with_context(|| format!("binding socket {}", socket_path.display()))?;
     set_socket_private(&socket_path)?;
 
+    let secret_count = vault.secrets.len();
     let state = Arc::new(Mutex::new(State {
         vault: Some(vault),
         passphrase: Some(passphrase),
@@ -82,8 +87,24 @@ pub fn run(paths: &Paths, ttl_secs: u64, _foreground: bool) -> Result<()> {
         ttl: Duration::from_secs(ttl_secs),
         vault_path,
         audit_path: paths.audit_file(),
+        secret_count,
     }));
     let own_uid = nix::unistd::getuid().as_raw();
+
+    // Proactive re-lock: enforce the idle TTL on a timer, not only when a request arrives.
+    // Without this the unlocked vault would linger in memory indefinitely whenever the
+    // daemon is idle — the TTL would mean "re-lock on the next request" rather than
+    // "re-lock after idle". Wake often enough to honor short TTLs, capped so long TTLs
+    // don't spin.
+    {
+        let state = Arc::clone(&state);
+        let tick = Duration::from_secs(ttl_secs.clamp(1, 15));
+        std::thread::spawn(move || loop {
+            std::thread::sleep(tick);
+            // enforce_ttl() re-locks (and logs) if idle past the TTL; a no-op otherwise.
+            let _ = state.lock().map(|mut st| st.enforce_ttl());
+        });
+    }
 
     eprintln!(
         "keep daemon listening on {} (idle re-lock: {}s)",
@@ -156,8 +177,8 @@ fn dispatch(req: Request, state: &Arc<Mutex<State>>, peer_pid: Option<i32>) -> R
         }
         Request::Status => {
             let unlocked = st.enforce_ttl();
-            let count = st.vault.as_ref().map(|v| v.secrets.len()).unwrap_or(0);
-            return Response::Status { unlocked, count };
+            // Report the last-known count even while locked (it's non-sensitive).
+            return Response::Status { unlocked, count: st.secret_count };
         }
         Request::Unlock { passphrase } => {
             if st.vault.is_some() {
@@ -288,6 +309,7 @@ fn dispatch(req: Request, state: &Arc<Mutex<State>>, peer_pid: Option<i32>) -> R
                 return Response::Error { message: e.to_string() };
             }
             st.loaded_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            st.secret_count = st.vault.as_ref().map(|v| v.secrets.len()).unwrap_or(0);
             let _ = audit::append(
                 &audit_path,
                 &AuditEntry::new(&agent, if existed { "update" } else { "add" }, "ok")
@@ -310,6 +332,7 @@ fn dispatch(req: Request, state: &Arc<Mutex<State>>, peer_pid: Option<i32>) -> R
                 return Response::Error { message: e.to_string() };
             }
             st.loaded_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            st.secret_count = st.vault.as_ref().map(|v| v.secrets.len()).unwrap_or(0);
             let _ = audit::append(
                 &audit_path,
                 &AuditEntry::new(&agent, "rm", "ok").pid(peer_pid).secret(&name),
