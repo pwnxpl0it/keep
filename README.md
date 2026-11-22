@@ -118,6 +118,7 @@ the passphrase directly.
 keep daemon --ttl 900        # unlock once; re-lock after 15 min idle
 keep status                  # running / unlocked / secret count
 keep lock                    # drop the in-memory vault now
+keep unlock                  # re-unlock a running daemon (prompts) — no restart
 ```
 
 ### systemd user unit
@@ -156,7 +157,8 @@ systemctl --user enable --now keep.service
 | `keep agents [--out f] [--as a] [--template t]` | generate/update the agent instruction block |
 | `keep git-credential <get\|store\|erase>` | git credential helper protocol |
 | `keep daemon [--ttl secs]` | run the broker daemon |
-| `keep lock` / `keep status` | drop in-memory vault / show state |
+| `keep lock` / `keep unlock` | drop / re-load the daemon's in-memory vault |
+| `keep status` | show daemon/vault state |
 | `keep audit [--tail N]` | view the audit log |
 
 ## Paths

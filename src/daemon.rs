@@ -147,7 +147,7 @@ fn handle_conn(stream: UnixStream, state: Arc<Mutex<State>>, own_uid: u32) -> Re
 fn dispatch(req: Request, state: &Arc<Mutex<State>>, peer_pid: Option<i32>) -> Response {
     let mut st = state.lock().unwrap();
 
-    // Ping/Status/Lock are always answerable.
+    // Ping/Status/Lock/Unlock are answerable regardless of lock state.
     match &req {
         Request::Ping => return Response::Pong,
         Request::Lock => {
@@ -158,6 +158,29 @@ fn dispatch(req: Request, state: &Arc<Mutex<State>>, peer_pid: Option<i32>) -> R
             let unlocked = st.enforce_ttl();
             let count = st.vault.as_ref().map(|v| v.secrets.len()).unwrap_or(0);
             return Response::Status { unlocked, count };
+        }
+        Request::Unlock { passphrase } => {
+            let pass = SecretString::from(passphrase.clone());
+            return match Vault::load(&st.vault_path, &pass) {
+                Ok(v) => {
+                    st.loaded_mtime = std::fs::metadata(&st.vault_path).and_then(|m| m.modified()).ok();
+                    st.vault = Some(v);
+                    st.passphrase = Some(pass);
+                    st.last_access = Instant::now();
+                    let _ = audit::append(
+                        &st.audit_path,
+                        &AuditEntry::new("cli", "unlock", "ok").pid(peer_pid),
+                    );
+                    Response::Ok
+                }
+                Err(e) => {
+                    let _ = audit::append(
+                        &st.audit_path,
+                        &AuditEntry::new("cli", "unlock", "denied").pid(peer_pid),
+                    );
+                    Response::Error { message: e.to_string() }
+                }
+            };
         }
         _ => {}
     }

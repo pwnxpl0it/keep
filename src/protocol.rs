@@ -13,6 +13,8 @@ pub enum Request {
     Ping,
     /// Drop the in-memory vault (re-lock).
     Lock,
+    /// Re-unlock a running daemon by loading the vault with this passphrase.
+    Unlock { passphrase: String },
     /// Report unlocked state and secret count.
     Status,
 }

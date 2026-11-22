@@ -112,6 +112,8 @@ enum Cmd {
     },
     /// Drop the daemon's in-memory vault.
     Lock,
+    /// Re-unlock a running daemon (prompts for the passphrase).
+    Unlock,
     /// Show daemon/vault status.
     Status,
     /// Show the audit log.
@@ -151,6 +153,7 @@ fn run() -> Result<()> {
         Cmd::GitCredential { action } => commands::git_credential(&paths, action),
         Cmd::Daemon { ttl, foreground } => daemon::run(&paths, ttl, foreground),
         Cmd::Lock => commands::lock(&paths),
+        Cmd::Unlock => commands::unlock(&paths),
         Cmd::Status => commands::status(&paths),
         Cmd::Audit { tail } => commands::audit_view(&paths, tail),
     }

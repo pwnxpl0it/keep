@@ -511,6 +511,25 @@ pub fn lock(paths: &Paths) -> Result<()> {
     }
 }
 
+pub fn unlock(paths: &Paths) -> Result<()> {
+    use age::secrecy::ExposeSecret;
+    // Require a running daemon — unlock only makes sense against one.
+    match client::query(&paths.socket_file(), &Request::Ping).ok().flatten() {
+        Some(Response::Pong) => {}
+        _ => bail!("no daemon running — start it with `keep daemon`"),
+    }
+    let pass = vault::obtain_passphrase(false)?;
+    let req = Request::Unlock { passphrase: pass.expose_secret().to_string() };
+    match client::query(&paths.socket_file(), &req)? {
+        Some(Response::Ok) => {
+            println!("Vault unlocked.");
+            Ok(())
+        }
+        Some(Response::Error { message }) => bail!("unlock failed: {message}"),
+        other => bail!("unexpected daemon response: {other:?}"),
+    }
+}
+
 pub fn status(paths: &Paths) -> Result<()> {
     match client::query(&paths.socket_file(), &Request::Status).ok().flatten() {
         Some(Response::Status { unlocked, count }) => {
