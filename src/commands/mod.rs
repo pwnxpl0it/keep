@@ -405,7 +405,7 @@ pub fn agents(
         Some(path) => {
             let existing = std::fs::read_to_string(path).ok();
             let merged = splice_managed(existing, &block);
-            std::fs::write(path, merged)
+            write_atomic(path, merged.as_bytes())
                 .with_context(|| format!("writing {}", path.display()))?;
             eprintln!("keep: updated the managed block in {}", path.display());
         }
@@ -432,6 +432,39 @@ fn splice_managed(existing: Option<String>, block: &str) -> String {
         }
         None => format!("{block}\n"),
     }
+}
+
+/// Write `bytes` to `path` atomically: write a sibling temp file, fsync, then rename over
+/// the target. A crash or full disk can never leave a half-written (truncated) document —
+/// the old file stays intact until the rename swaps the complete one in. Unlike the vault
+/// writer this keeps normal (umask) permissions, since these are user-readable docs like
+/// `CLAUDE.md`/`AGENTS.md`, often checked into git — and preserves the target's existing
+/// mode when it already exists.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(d) = dir {
+        std::fs::create_dir_all(d).ok();
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".keep-tmp");
+    let tmp = path.with_file_name(name);
+
+    {
+        let mut f = std::fs::File::create(&tmp)
+            .with_context(|| format!("creating temp file {}", tmp.display()))?;
+        f.write_all(bytes).context("writing temp file")?;
+        f.sync_all().ok();
+    }
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(path) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(meta.permissions().mode()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("renaming into {}", path.display()));
+    }
+    Ok(())
 }
 
 pub fn audit_view(paths: &Paths, tail: Option<usize>) -> Result<()> {
