@@ -52,8 +52,10 @@ enum Cmd {
         #[arg(long = "as")]
         agent: Option<String>,
     },
-    /// List secret names and metadata (never values).
+    /// List secret names and metadata (never values or allow-lists).
     List,
+    /// Show each secret's allow-list (policy). Requires the passphrase; never via the daemon.
+    Acl,
     /// Remove a secret.
     Rm { name: String },
     /// Run a command with secrets injected as env vars into the child only.
@@ -139,6 +141,7 @@ fn run() -> Result<()> {
         }
         Cmd::Get { name, agent } => commands::get(&paths, name, agent),
         Cmd::List => commands::list(&paths),
+        Cmd::Acl => commands::acl(&paths),
         Cmd::Rm { name } => commands::rm(&paths, name),
         Cmd::Exec { agent, scope, cmd } => commands::exec(&paths, agent, scope, cmd),
         Cmd::Env { names, agent } => commands::env(&paths, names, agent),

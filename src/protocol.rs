@@ -37,11 +37,15 @@ pub enum Response {
     Error { message: String },
 }
 
+/// Non-sensitive descriptors returned to any caller (including over the socket).
+///
+/// The allow-list is deliberately **absent**: since `--as <agent>` is advisory, exposing
+/// which agents a secret permits would hand any agent the exact name to impersonate.
+/// Policy is viewed only through `keep acl`, which requires a direct passphrase unlock.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SecretMeta {
     pub name: String,
     pub env: Option<String>,
-    pub allowed_agents: Vec<String>,
     pub hosts: Vec<String>,
     pub description: Option<String>,
     pub updated: Option<String>,

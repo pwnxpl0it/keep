@@ -68,6 +68,67 @@ fn list_never_prints_value() {
     assert!(!out.contains("ghp_TESTVALUE"), "list leaked the secret value");
 }
 
+/// Add a secret whose allow-list contains a distinctive sentinel, so we can assert the
+/// allow-list never appears in agent-facing output but does appear in `keep acl`.
+fn add_sentinel(env: &Env) {
+    let (ok, _, err) = env.run(
+        &["add", "db", "--env", "DB_URL", "--allow", "zz-sentinel-agent"],
+        Some("postgres://x"),
+    );
+    assert!(ok, "add sentinel failed: {err}");
+}
+
+#[test]
+fn list_hides_the_allow_list() {
+    let env = Env::new();
+    init_with_github(&env);
+    add_sentinel(&env);
+    let (ok, out, _) = env.run(&["list"], None);
+    assert!(ok);
+    // Names and env are shown...
+    assert!(out.contains("github") && out.contains("db"));
+    // ...but the allow-list must never be: it's an impersonation recipe.
+    assert!(!out.contains("zz-sentinel-agent"), "list leaked the allow-list");
+}
+
+#[test]
+fn agents_block_hides_the_allow_list() {
+    let env = Env::new();
+    init_with_github(&env);
+    add_sentinel(&env);
+    let doc = env.dir.path().join("AGENTS.md");
+    let (ok, _, err) = env.run(&["agents", "--out", doc.to_str().unwrap(), "--as", "claude"], None);
+    assert!(ok, "agents failed: {err}");
+    let body = std::fs::read_to_string(&doc).unwrap();
+    assert!(body.contains("DB_URL"), "metadata should still be listed");
+    assert!(!body.contains("zz-sentinel-agent"), "agents block leaked the allow-list");
+    assert!(!body.to_lowercase().contains("| scope |"), "scope column should be gone");
+}
+
+#[test]
+fn acl_shows_the_allow_list_with_the_passphrase() {
+    let env = Env::new();
+    init_with_github(&env);
+    add_sentinel(&env);
+    let (ok, out, err) = env.run(&["acl"], None);
+    assert!(ok, "acl failed: {err}");
+    // The user, who holds the passphrase, sees the policy here and nowhere else.
+    assert!(out.contains("zz-sentinel-agent"), "acl should show the allow-list");
+    assert!(out.contains("db") && out.contains("github"));
+}
+
+#[test]
+fn acl_requires_the_key() {
+    let env = Env::new();
+    init_with_github(&env);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_keep"));
+    cmd.env("KEEP_HOME", env.dir.path())
+        .env("KEEP_PASSPHRASE", "WRONG")
+        .args(["acl"]);
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success(), "acl must require the correct passphrase");
+}
+
 #[test]
 fn scoping_denies_unlisted_agent() {
     let env = Env::new();
