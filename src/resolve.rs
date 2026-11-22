@@ -100,7 +100,6 @@ impl<'a> Resolver<'a> {
                 .map(|(name, s)| SecretMeta {
                     name: name.clone(),
                     env: s.env.clone(),
-                    allowed_agents: s.allowed_agents.clone(),
                     hosts: s.hosts.clone(),
                     description: s.description.clone(),
                     updated: s.updated.clone(),

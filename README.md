@@ -24,7 +24,10 @@ another.
 - **No plaintext sprawl** — `keep exec` injects a secret into a single child process's
   environment; it never lands in your interactive shell, history, or on disk.
 - **Scoping** — each secret declares which agents may read it, bounding the blast radius
-  of a *misconfigured* (not malicious) agent.
+  of a *misconfigured* (not malicious) agent. The allow-list is **policy you manage, not
+  data agents see**: since `--as <agent>` is advisory, exposing which names are permitted
+  would just tell an agent what to impersonate. So `list`/`agents`/the socket never reveal
+  it — only `keep acl`, behind the passphrase, does. Agents experience it only as allow/deny.
 - **Audit** — every access (granted, denied, not-found) is logged with timestamp, agent,
   pid, secret name, and result. Values are never logged.
 - **Cross-user & at-rest-theft defense** — the socket is `0600` and peer UID is checked
@@ -44,7 +47,7 @@ cargo build --release && cp target/release/keep ~/.local/bin/
 keep init                                   # create the vault, set a master passphrase
 printf '%s' ghp_xxx | keep add github \
     --env GITHUB_TOKEN --host github.com --allow claude,ci
-keep list                                   # names + metadata only, never values
+keep list                                   # names + metadata only, never values or allow-lists
 ```
 
 ## How a secret reaches a process
@@ -149,7 +152,8 @@ systemctl --user enable --now keep.service
 | `keep init` | create the encrypted vault |
 | `keep add <name> [--env E] [--host H]... [--allow a,b] [--desc ...]` | add/update a secret (value from stdin or no-echo prompt) |
 | `keep get <name> [--as agent]` | print a value to stdout |
-| `keep list` | list names + metadata (never values) |
+| `keep list` | list names + metadata (never values or allow-lists) |
+| `keep acl` | show each secret's allow-list — policy; needs the passphrase, never the daemon |
 | `keep rm <name>` | remove a secret |
 | `keep exec [--as a] --scope n,m -- <cmd>` | run a command with secrets in the child env only |
 | `keep env <names...> [--as a]` | print `export VAR=...` lines (whole-shell load) |

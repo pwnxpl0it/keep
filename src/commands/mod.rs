@@ -122,16 +122,42 @@ pub fn list(paths: &Paths) -> Result<()> {
         println!("(no secrets)");
         return Ok(());
     }
-    println!("{:<20} {:<18} {:<16} {}", "NAME", "ENV", "AGENTS", "HOSTS");
+    println!("{:<20} {:<20} {}", "NAME", "ENV", "HOSTS");
     for s in secrets {
         let env = s.env.clone().unwrap_or_else(|| derive_env_name(&s.name));
-        println!(
-            "{:<20} {:<18} {:<16} {}",
-            s.name,
-            env,
-            s.allowed_agents.join(","),
-            s.hosts.join(",")
-        );
+        let hosts = if s.hosts.is_empty() { "—".to_string() } else { s.hosts.join(",") };
+        println!("{:<20} {:<20} {}", s.name, env, hosts);
+    }
+    println!("\n(allow-lists are policy; view them with `keep acl`)");
+    Ok(())
+}
+
+/// Show each secret's allow-list. This is **policy the user manages**, not information
+/// agents may read — so it always unlocks the vault directly with the passphrase and never
+/// goes through the daemon socket. An autonomous agent has no passphrase, so it cannot run
+/// this (the prompt fails with no tty), while `keep list` stays passphrase-free.
+pub fn acl(paths: &Paths) -> Result<()> {
+    let vault_path = paths.vault_file();
+    if !vault_path.exists() {
+        bail!("no vault found — run `keep init` first");
+    }
+    let pass = vault::obtain_passphrase(false)?;
+    let vault = Vault::load(&vault_path, &pass)?;
+    if vault.secrets.is_empty() {
+        println!("(no secrets)");
+        return Ok(());
+    }
+    let mut names: Vec<&String> = vault.secrets.keys().collect();
+    names.sort();
+    println!("{:<20} {}", "NAME", "ALLOWED AGENTS");
+    for name in names {
+        let s = &vault.secrets[name];
+        let scope = if s.allowed_agents.is_empty() || s.allowed_agents.iter().any(|a| a == "*") {
+            "* (any agent)".to_string()
+        } else {
+            s.allowed_agents.join(", ")
+        };
+        println!("{name:<20} {scope}");
     }
     Ok(())
 }
@@ -360,12 +386,13 @@ pub fn agents(
     let secrets_md = if metas.is_empty() {
         "_No secrets stored yet. Add one with `keep add <name>`._".to_string()
     } else {
-        let mut t = String::from("| secret | env var | hosts | scope |\n|---|---|---|---|\n");
+        // No scope/allow-list column: agents must not learn which `--as` names are
+        // permitted, or they could impersonate them. Policy is the user's, via `keep acl`.
+        let mut t = String::from("| secret | env var | hosts |\n|---|---|---|\n");
         for m in &metas {
             let env = m.env.clone().unwrap_or_else(|| derive_env_name(&m.name));
             let hosts = if m.hosts.is_empty() { "—".to_string() } else { m.hosts.join(", ") };
-            let scope = m.allowed_agents.join(", ");
-            t.push_str(&format!("| `{}` | `{}` | {} | {} |\n", m.name, env, hosts, scope));
+            t.push_str(&format!("| `{}` | `{}` | {} |\n", m.name, env, hosts));
         }
         t
     };
