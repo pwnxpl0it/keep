@@ -42,6 +42,12 @@ impl Paths {
         self.data_dir.join("audit.log")
     }
 
+    /// Cleartext (0600) index of non-sensitive descriptors — no values, no allow-lists —
+    /// so metadata commands can run without the passphrase.
+    pub fn index_file(&self) -> PathBuf {
+        self.data_dir.join("vault.index.json")
+    }
+
     pub fn socket_file(&self) -> PathBuf {
         self.runtime_dir.join("keep.sock")
     }

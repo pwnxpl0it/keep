@@ -19,8 +19,11 @@ another.
 
 **What it genuinely buys you:**
 
-- **Encryption at rest** — secrets live in one age-encrypted vault, not scattered across
-  plaintext dotfiles, shell rc files, and agent configs.
+- **Encryption at rest** — secret *values* and *allow-lists* live in one age-encrypted
+  vault, not scattered across plaintext dotfiles, shell rc files, and agent configs. A
+  small cleartext index (`vault.index.json`, 0600) holds only non-sensitive descriptors —
+  names, env vars, hosts — so metadata commands need no passphrase. At-rest theft of that
+  file reveals *which* secrets exist, never their values or who may read them.
 - **No plaintext sprawl** — `keep exec` injects a secret into a single child process's
   environment; it never lands in your interactive shell, history, or on disk.
 - **Scoping** — each secret declares which agents may read it, bounding the blast radius
@@ -114,8 +117,10 @@ git config --global credential.https://github.com.helper '!keep git-credential'
 ## Daemon (optional)
 
 Run a background daemon so you unlock once; it holds the vault in memory and serves the
-socket, re-locking after an idle TTL. Commands auto-detect it; without it they prompt for
-the passphrase directly.
+socket, re-locking after an idle TTL. Value commands (`get`, `exec`, `render`, the git
+helper) auto-detect it; without it they prompt for the passphrase directly. Metadata
+commands (`list`, `agents`, `status`) read the cleartext public index and never need the
+passphrase or the daemon at all.
 
 ```sh
 keep daemon --ttl 900        # unlock once; re-lock after 15 min idle
@@ -154,6 +159,7 @@ systemctl --user enable --now keep.service
 | `keep get <name> [--as agent]` | print a value to stdout |
 | `keep list` | list names + metadata (never values or allow-lists) |
 | `keep acl` | show each secret's allow-list — policy; needs the passphrase, never the daemon |
+| `keep reindex` | rebuild the public metadata index from the vault (needs the passphrase) |
 | `keep rm <name>` | remove a secret |
 | `keep exec [--as a] --scope n,m -- <cmd>` | run a command with secrets in the child env only |
 | `keep env <names...> [--as a]` | print `export VAR=...` lines (whole-shell load) |
@@ -170,6 +176,7 @@ systemctl --user enable --now keep.service
 | | |
 |---|---|
 | Vault | `~/.local/share/keep/vault.age` (0600) |
+| Public index | `~/.local/share/keep/vault.index.json` (0600, cleartext — names/env/hosts only) |
 | Audit log | `~/.local/share/keep/audit.log` (0600, JSONL) |
 | Socket | `$XDG_RUNTIME_DIR/keep.sock` (0600) |
 
