@@ -13,6 +13,8 @@ pub enum Request {
     Ping,
     /// Drop the in-memory vault (re-lock).
     Lock,
+    /// Re-unlock the in-memory vault with the passphrase (reverse of `Lock`).
+    Unlock { passphrase: String },
     /// Report unlocked state and secret count.
     Status,
     /// Insert or update a secret (and persist to disk). `value: None` keeps the

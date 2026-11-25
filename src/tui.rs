@@ -1,11 +1,13 @@
 //! `keep tui` — a terminal dashboard for the vault: browse, add, edit, delete, reveal,
-//! copy, exec, a command palette, pane switching, watch the live audit feed, and lock.
+//! copy, exec, pane switching, watch the live audit feed, and lock/unlock (with a
+//! passphrase prompt) the daemon's in-memory vault.
 
 use crate::client;
 use crate::config::Paths;
-use crate::protocol::{Request, SecretMeta};
+use crate::protocol::{Request, Response, SecretMeta};
 use crate::resolve::{GetOutcome, PutSpec, Resolver};
-use crate::vault::derive_env_name;
+use crate::vault::{self, derive_env_name};
+use age::secrecy::ExposeSecret;
 use anyhow::Result;
 use base64::Engine;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -198,7 +200,7 @@ impl<'a> App<'a> {
             let _ = client::query(&self.paths.socket_file(), &Request::Lock);
             self.locked = true;
             self.revealed = None;
-            self.message = Some("vault locked — in-memory secrets dropped".into());
+            self.message = Some("vault locked — in-memory secrets dropped. press l to unlock".into());
             self.load_audit();
         } else {
             self.message = Some("direct session (no daemon) — press q to exit".into());
@@ -404,7 +406,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<
                 } else if app.filtering {
                     handle_filter_key(app, key.code);
                 } else {
-                    handle_browse_key(app, key.code);
+                    handle_browse_key(terminal, app, key.code);
                 }
 
                 if app.should_quit {
@@ -417,7 +419,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<
     Ok(())
 }
 
-fn handle_browse_key(app: &mut App, code: KeyCode) {
+fn handle_browse_key(terminal: &mut ratatui::DefaultTerminal, app: &mut App, code: KeyCode) {
     match code {
         KeyCode::Char('q') | KeyCode::Esc => app.should_quit = true,
         KeyCode::Char('j') | KeyCode::Down => match app.focus {
@@ -434,7 +436,13 @@ fn handle_browse_key(app: &mut App, code: KeyCode) {
         KeyCode::Char('a') => app.open_add(),
         KeyCode::Char('E') => app.open_edit(),
         KeyCode::Char('d') => app.request_delete(),
-        KeyCode::Char('l') => app.lock(),
+        KeyCode::Char('l') => {
+            if app.locked {
+                unlock(terminal, app);
+            } else {
+                app.lock();
+            }
+        }
         KeyCode::Char('/') => app.open_filter(),
         KeyCode::Tab | KeyCode::BackTab => app.toggle_focus(),
         KeyCode::Char('g') => app.refresh(),
@@ -553,6 +561,51 @@ fn run_exec(terminal: &mut ratatui::DefaultTerminal, app: &mut App) {
     let _ = terminal.clear();
     app.load_audit();
     app.message = Some(format!("exec: injected {var} into child (not shown here)"));
+}
+
+/// Re-unlock the daemon's vault. Suspends the TUI so the no-echo passphrase prompt uses
+/// the real terminal, sends the passphrase to the daemon, then resumes and reconnects.
+/// The passphrase is never echoed and never drawn on the TUI.
+fn unlock(terminal: &mut ratatui::DefaultTerminal, app: &mut App) {
+    if !app.locked {
+        return;
+    }
+    if !app.daemon {
+        // A direct (no-daemon) session holds its own vault; there's nothing to re-unlock.
+        app.message = Some("no daemon to unlock (direct session) — press q to exit".into());
+        return;
+    }
+
+    ratatui::restore();
+    println!("\n\x1b[1m[keep] unlock vault\x1b[0m");
+    // obtain_passphrase honors KEEP_PASSPHRASE, else prompts with no echo.
+    let pass = vault::obtain_passphrase(false);
+    let resp = pass.as_ref().map(|p| {
+        let req = Request::Unlock { passphrase: p.expose_secret().to_string() };
+        client::query(&app.paths.socket_file(), &req)
+    });
+
+    *terminal = ratatui::init();
+    let _ = terminal.clear();
+
+    match resp {
+        Err(e) => app.message = Some(format!("unlock cancelled: {e}")),
+        Ok(Ok(Some(Response::Ok))) => match Resolver::new(app.paths) {
+            Ok(r) => {
+                app.resolver = r;
+                app.daemon = app.resolver.is_daemon();
+                app.locked = false;
+                app.revealed = None;
+                app.refresh();
+                app.message = Some("vault unlocked".into());
+            }
+            Err(e) => app.message = Some(format!("unlocked, but reconnect failed: {e}")),
+        },
+        Ok(Ok(Some(Response::Error { message }))) => {
+            app.message = Some(format!("unlock failed: {message}"));
+        }
+        Ok(_) => app.message = Some("unlock failed: no daemon response".into()),
+    }
 }
 
 fn osc52_copy(value: &str) {
@@ -780,9 +833,10 @@ fn draw_footer(f: &mut Frame, app: &App, area: Rect) {
         ])
     } else {
         let mut spans = Vec::new();
+        let lock_label = if app.locked { "unlock" } else { "lock" };
         let keys = [
             ("↑↓/jk", "nav"), ("⏎", "reveal"), ("c", "copy"), ("e", "exec"),
-            ("a", "add"), ("E", "edit"), ("d", "del"), ("l", "lock"),
+            ("a", "add"), ("E", "edit"), ("d", "del"), ("l", lock_label),
             ("/", "filter"), ("tab", "pane"), ("q", "quit"),
         ];
         for (k, label) in keys {
@@ -894,6 +948,34 @@ mod tests {
         assert!(text.contains("audit"), "audit pane missing");
         // Value must stay masked until revealed — the plaintext must not be on screen.
         assert!(!text.contains("ghp_SECRET"), "TUI leaked an unrevealed secret value");
+
+        std::env::remove_var("KEEP_HOME");
+        std::env::remove_var("KEEP_PASSPHRASE");
+    }
+
+    #[test]
+    fn footer_offers_unlock_when_locked() {
+        let _g = ENV_LOCK.lock().unwrap();
+        let paths = setup("lockedfooter");
+
+        let mut app = App::new(&paths).unwrap();
+        app.locked = true;
+        app.message = None; // let the keybar render (not a status message)
+
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| draw(f, &app)).unwrap();
+        let buf = term.backend().buffer();
+        let area = *buf.area();
+        let mut text = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                text.push_str(buf[(x, y)].symbol());
+            }
+        }
+
+        // While locked the status bar reads "LOCKED" (never "unlocked"), so the only source
+        // of "unlock" on screen is the footer's `l` label — proving the toggle wiring.
+        assert!(text.contains("unlock"), "footer should offer 'unlock' when locked");
 
         std::env::remove_var("KEEP_HOME");
         std::env::remove_var("KEEP_PASSPHRASE");

@@ -39,6 +39,17 @@ impl State {
         self.loaded_mtime = None;
     }
 
+    /// Re-unlock the in-memory vault with the passphrase. Errors (wrong passphrase) leave
+    /// the daemon locked.
+    fn unlock(&mut self, pass: SecretString) -> std::result::Result<(), String> {
+        let v = Vault::load(&self.vault_path, &pass).map_err(|e| e.to_string())?;
+        self.loaded_mtime = std::fs::metadata(&self.vault_path).and_then(|m| m.modified()).ok();
+        self.vault = Some(v);
+        self.passphrase = Some(pass);
+        self.last_access = Instant::now();
+        Ok(())
+    }
+
     /// Reload the vault from disk if the file changed (and we still hold the passphrase).
     fn reload_if_changed(&mut self) -> Result<()> {
         let (Some(pass), true) = (self.passphrase.as_ref(), self.vault.is_some()) else {
@@ -153,6 +164,15 @@ fn dispatch(req: Request, state: &Arc<Mutex<State>>, peer_pid: Option<i32>) -> R
         Request::Lock => {
             st.lock();
             return Response::Ok;
+        }
+        Request::Unlock { passphrase } => {
+            if st.vault.is_some() {
+                return Response::Ok; // already unlocked
+            }
+            return match st.unlock(SecretString::from(passphrase.clone())) {
+                Ok(()) => Response::Ok,
+                Err(message) => Response::Error { message },
+            };
         }
         Request::Status => {
             let unlocked = st.enforce_ttl();
