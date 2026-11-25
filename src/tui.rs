@@ -13,7 +13,7 @@ use base64::Engine;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::time::{Duration, Instant};
 
 const FIELD_LABELS: [&str; 5] = ["name", "env", "hosts", "allow", "value"];
@@ -315,8 +315,8 @@ impl<'a> App<'a> {
         let name = self.secrets[i].name.clone();
         match self.resolver.get(&name, &self.agent) {
             Ok(GetOutcome::Value { value, .. }) => {
-                osc52_copy(&value);
-                self.message = Some(format!("copied '{name}' to clipboard"));
+                let how = copy_to_clipboard(&value);
+                self.message = Some(format!("copied '{name}' to clipboard ({how})"));
             }
             Ok(GetOutcome::Denied(r)) => self.message = Some(format!("access denied — {r}")),
             Ok(GetOutcome::NotFound) => self.message = Some("not found".into()),
@@ -609,9 +609,84 @@ fn unlock(terminal: &mut ratatui::DefaultTerminal, app: &mut App) {
     }
 }
 
-fn osc52_copy(value: &str) {
+/// Copy `value` to the clipboard via two independent mechanisms, so it works both locally
+/// and over SSH: a native clipboard command (when one is available) and an OSC52 escape
+/// (which a terminal, including a remote one, turns into a clipboard write). Returns a short
+/// label of what was used, for the status line. No-ops when not attached to a terminal
+/// (tests / pipes) so it never emits escapes or spawns tools there.
+fn copy_to_clipboard(value: &str) -> &'static str {
+    if !std::io::stdout().is_terminal() {
+        return "skipped (no tty)";
+    }
+    let native = native_clipboard_copy(value);
+    osc52_copy(value);
+    native.unwrap_or("OSC52")
+}
+
+/// Pipe `value` into the first available platform clipboard command (via stdin, so it never
+/// appears in argv/`ps`). Returns the label to show on success.
+fn native_clipboard_copy(value: &str) -> Option<&'static str> {
+    let mut candidates: Vec<(&str, Vec<&str>)> = Vec::new();
+    if std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSLENV").is_some() {
+        candidates.push(("clip.exe", vec![])); // WSL → Windows clipboard
+    }
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        candidates.push(("wl-copy", vec![]));
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        candidates.push(("xclip", vec!["-selection", "clipboard"]));
+        candidates.push(("xsel", vec!["--clipboard", "--input"]));
+    }
+    if cfg!(target_os = "macos") {
+        candidates.push(("pbcopy", vec![]));
+    }
+    for (prog, args) in candidates {
+        if run_with_stdin(prog, &args, value) {
+            return Some("clipboard");
+        }
+    }
+    None
+}
+
+fn run_with_stdin(prog: &str, args: &[&str], input: &str) -> bool {
+    use std::process::{Command, Stdio};
+    let Ok(mut child) = Command::new(prog)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false; // tool not installed
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(input.as_bytes()).is_err() {
+            let _ = child.wait();
+            return false;
+        }
+    }
+    matches!(child.wait(), Ok(s) if s.success())
+}
+
+/// Build the OSC52 clipboard-set escape, wrapped for tmux/screen passthrough when needed —
+/// a bare sequence is swallowed inside a multiplexer.
+fn osc52_sequence(value: &str, tmux: bool, screen: bool) -> String {
     let b64 = base64::engine::general_purpose::STANDARD.encode(value.as_bytes());
-    let seq = format!("\x1b]52;c;{b64}\x07");
+    let osc = format!("\x1b]52;c;{b64}\x07");
+    if tmux {
+        // tmux passthrough: wrap in DCS and double every ESC in the payload.
+        format!("\x1bPtmux;{}\x1b\\", osc.replace('\x1b', "\x1b\x1b"))
+    } else if screen {
+        format!("\x1bP{}\x1b\\", osc.replace('\x1b', "\x1b\x1b"))
+    } else {
+        osc
+    }
+}
+
+fn osc52_copy(value: &str) {
+    let tmux = std::env::var_os("TMUX").is_some();
+    let screen = std::env::var("TERM").map(|t| t.starts_with("screen")).unwrap_or(false);
+    let seq = osc52_sequence(value, tmux, screen);
     let mut out = std::io::stdout();
     let _ = out.write_all(seq.as_bytes());
     let _ = out.flush();
@@ -952,6 +1027,21 @@ mod tests {
 
         std::env::remove_var("KEEP_HOME");
         std::env::remove_var("KEEP_PASSPHRASE");
+    }
+
+    #[test]
+    fn osc52_wraps_for_multiplexers() {
+        let plain = osc52_sequence("hi", false, false);
+        assert!(plain.starts_with("\x1b]52;c;") && plain.ends_with('\x07'), "plain OSC52 shape");
+        assert!(!plain.contains("\x1bPtmux;"));
+
+        let tmuxed = osc52_sequence("hi", true, false);
+        assert!(tmuxed.starts_with("\x1bPtmux;"), "tmux DCS prefix");
+        assert!(tmuxed.ends_with("\x1b\\"), "tmux DCS terminator");
+        assert!(tmuxed.contains("\x1b\x1b]52;c;"), "ESC must be doubled inside tmux passthrough");
+
+        let screened = osc52_sequence("hi", false, true);
+        assert!(screened.starts_with("\x1bP") && screened.ends_with("\x1b\\"));
     }
 
     #[test]
