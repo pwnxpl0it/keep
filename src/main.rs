@@ -8,6 +8,7 @@ mod daemon;
 mod policy;
 mod protocol;
 mod resolve;
+mod tui;
 mod vault;
 
 use anyhow::Result;
@@ -123,6 +124,8 @@ enum Cmd {
         #[arg(long)]
         tail: Option<usize>,
     },
+    /// Open the terminal dashboard (browse secrets, reveal, lock, watch the audit feed).
+    Tui,
 }
 
 fn main() {
@@ -159,5 +162,6 @@ fn run() -> Result<()> {
         Cmd::Unlock => commands::unlock(&paths),
         Cmd::Status => commands::status(&paths),
         Cmd::Audit { tail } => commands::audit_view(&paths, tail),
+        Cmd::Tui => tui::run(&paths),
     }
 }

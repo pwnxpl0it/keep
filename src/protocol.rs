@@ -17,6 +17,19 @@ pub enum Request {
     Unlock { passphrase: String },
     /// Report unlocked state and secret count.
     Status,
+    /// Insert or update a secret (and persist to disk). `value: None` keeps the
+    /// existing value (edit without changing the secret).
+    Put {
+        agent: String,
+        name: String,
+        value: Option<String>,
+        env: Option<String>,
+        hosts: Vec<String>,
+        allow: Vec<String>,
+        desc: Option<String>,
+    },
+    /// Remove a secret (and persist to disk).
+    Remove { agent: String, name: String },
 }
 
 #[derive(Serialize, Deserialize, Debug)]

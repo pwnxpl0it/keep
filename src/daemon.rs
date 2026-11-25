@@ -4,7 +4,7 @@ use crate::audit::{self, AuditEntry};
 use crate::config::Paths;
 use crate::policy;
 use crate::protocol::{Request, Response, SecretMeta};
-use crate::vault::{self, Vault};
+use crate::vault::{self, Secret, Vault};
 use anyhow::{Context, Result};
 use age::secrecy::SecretString;
 use std::io::{BufRead, BufReader, Write};
@@ -160,6 +160,9 @@ fn dispatch(req: Request, state: &Arc<Mutex<State>>, peer_pid: Option<i32>) -> R
             return Response::Status { unlocked, count };
         }
         Request::Unlock { passphrase } => {
+            if st.vault.is_some() {
+                return Response::Ok; // already unlocked
+            }
             let pass = SecretString::from(passphrase.clone());
             return match Vault::load(&st.vault_path, &pass) {
                 Ok(v) => {
@@ -241,7 +244,79 @@ fn dispatch(req: Request, state: &Arc<Mutex<State>>, peer_pid: Option<i32>) -> R
                 .unwrap_or_default();
             Response::List { secrets }
         }
-        _ => unreachable!("handled above"),
+        Request::Put { agent, name, value, env, hosts, allow, desc } => {
+            let pass = match st.passphrase.as_ref() {
+                Some(p) => vault::clone_secret(p),
+                None => return Response::Locked,
+            };
+            let path = st.vault_path.clone();
+            let now = chrono::Utc::now().to_rfc3339();
+            let vault = st.vault.as_mut().unwrap();
+            let created = vault.secrets.get(&name).and_then(|s| s.created.clone());
+            let final_value = match value {
+                Some(v) => v,
+                None => match vault.secrets.get(&name) {
+                    Some(s) => s.value.clone(),
+                    None => return Response::Error { message: "value required for a new secret".into() },
+                },
+            };
+            // Empty allow keeps the existing policy on an edit (the allow-list is hidden
+            // from metadata, so the TUI can't resend it); only a brand-new secret defaults
+            // to "*". This prevents an edit from silently widening access to everyone.
+            let allowed = if !allow.is_empty() {
+                allow
+            } else {
+                match vault.secrets.get(&name) {
+                    Some(s) => s.allowed_agents.clone(),
+                    None => vec!["*".to_string()],
+                }
+            };
+            let existed = vault.secrets.contains_key(&name);
+            vault.secrets.insert(
+                name.clone(),
+                Secret {
+                    value: final_value,
+                    env,
+                    allowed_agents: allowed,
+                    hosts,
+                    description: desc,
+                    created: Some(created.unwrap_or_else(|| now.clone())),
+                    updated: Some(now),
+                },
+            );
+            if let Err(e) = vault.save(&path, &pass) {
+                return Response::Error { message: e.to_string() };
+            }
+            st.loaded_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let _ = audit::append(
+                &audit_path,
+                &AuditEntry::new(&agent, if existed { "update" } else { "add" }, "ok")
+                    .pid(peer_pid)
+                    .secret(&name),
+            );
+            Response::Ok
+        }
+        Request::Remove { agent, name } => {
+            let pass = match st.passphrase.as_ref() {
+                Some(p) => vault::clone_secret(p),
+                None => return Response::Locked,
+            };
+            let path = st.vault_path.clone();
+            let vault = st.vault.as_mut().unwrap();
+            if vault.secrets.remove(&name).is_none() {
+                return Response::NotFound;
+            }
+            if let Err(e) = vault.save(&path, &pass) {
+                return Response::Error { message: e.to_string() };
+            }
+            st.loaded_mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            let _ = audit::append(
+                &audit_path,
+                &AuditEntry::new(&agent, "rm", "ok").pid(peer_pid).secret(&name),
+            );
+            Response::Ok
+        }
+        _ => unreachable!("Ping/Lock/Status handled above"),
     }
 }
 

@@ -6,8 +6,10 @@ use crate::client;
 use crate::config::Paths;
 use crate::policy;
 use crate::protocol::{Request, Response, SecretMeta};
-use crate::vault::{self, Vault};
+use crate::vault::{self, Secret, Vault};
+use age::secrecy::SecretString;
 use anyhow::{bail, Result};
+use std::path::PathBuf;
 
 pub enum GetOutcome {
     Value { value: String, env: Option<String>, hosts: Vec<String> },
@@ -15,9 +17,19 @@ pub enum GetOutcome {
     NotFound,
 }
 
+/// Fields for inserting/updating a secret. `value: None` keeps the existing value.
+pub struct PutSpec {
+    pub name: String,
+    pub value: Option<String>,
+    pub env: Option<String>,
+    pub hosts: Vec<String>,
+    pub allow: Vec<String>,
+    pub desc: Option<String>,
+}
+
 enum Backend {
     Daemon,
-    Direct(Vault),
+    Direct { vault: Vault, pass: SecretString, path: PathBuf },
 }
 
 pub struct Resolver<'a> {
@@ -42,7 +54,12 @@ impl<'a> Resolver<'a> {
         }
         let pass = vault::obtain_passphrase(false)?;
         let v = Vault::load(&vault_path, &pass)?;
-        Ok(Self { paths, backend: Backend::Direct(v) })
+        Ok(Self { paths, backend: Backend::Direct { vault: v, pass, path: vault_path } })
+    }
+
+    /// True when backed by a running, unlocked daemon (vs. a direct in-process unlock).
+    pub fn is_daemon(&self) -> bool {
+        matches!(self.backend, Backend::Daemon)
     }
 
     pub fn get(&self, name: &str, agent: &str) -> Result<GetOutcome> {
@@ -62,7 +79,7 @@ impl<'a> Resolver<'a> {
                     other => bail!("unexpected daemon response: {other:?}"),
                 }
             }
-            Backend::Direct(v) => {
+            Backend::Direct { vault: v, .. } => {
                 let entry = v.secrets.get(name);
                 let result = match entry {
                     None => "not_found",
@@ -94,7 +111,7 @@ impl<'a> Resolver<'a> {
                 Some(Response::List { secrets }) => Ok(secrets),
                 other => bail!("unexpected daemon response: {other:?}"),
             },
-            Backend::Direct(v) => Ok(v
+            Backend::Direct { vault: v, .. } => Ok(v
                 .secrets
                 .iter()
                 .map(|(name, s)| SecretMeta {
@@ -105,6 +122,100 @@ impl<'a> Resolver<'a> {
                     updated: s.updated.clone(),
                 })
                 .collect()),
+        }
+    }
+
+    /// Insert or update a secret and persist it. In daemon mode the daemon writes
+    /// (it holds the passphrase); in direct mode this process re-encrypts the vault.
+    pub fn put(&mut self, agent: &str, spec: PutSpec) -> Result<()> {
+        match &mut self.backend {
+            Backend::Daemon => {
+                let req = Request::Put {
+                    agent: agent.to_string(),
+                    name: spec.name,
+                    value: spec.value,
+                    env: spec.env,
+                    hosts: spec.hosts,
+                    allow: spec.allow,
+                    desc: spec.desc,
+                };
+                match client::query(&self.paths.socket_file(), &req)? {
+                    Some(Response::Ok) => Ok(()),
+                    Some(Response::Error { message }) => bail!("{message}"),
+                    Some(Response::Locked) => bail!("daemon re-locked; restart `keep daemon`"),
+                    other => bail!("unexpected daemon response: {other:?}"),
+                }
+            }
+            Backend::Direct { vault, pass, path } => {
+                let now = chrono::Utc::now().to_rfc3339();
+                let created = vault.secrets.get(&spec.name).and_then(|s| s.created.clone());
+                let value = match spec.value {
+                    Some(v) => v,
+                    None => vault
+                        .secrets
+                        .get(&spec.name)
+                        .map(|s| s.value.clone())
+                        .ok_or_else(|| anyhow::anyhow!("value required for a new secret"))?,
+                };
+                // Empty allow keeps the existing policy on an edit; only a new secret
+                // defaults to "*". (The allow-list is hidden from metadata, so an edit
+                // can't resend it — don't let that silently widen access.)
+                let allowed = if !spec.allow.is_empty() {
+                    spec.allow
+                } else {
+                    vault
+                        .secrets
+                        .get(&spec.name)
+                        .map(|s| s.allowed_agents.clone())
+                        .unwrap_or_else(|| vec!["*".to_string()])
+                };
+                let existed = vault.secrets.contains_key(&spec.name);
+                vault.secrets.insert(
+                    spec.name.clone(),
+                    Secret {
+                        value,
+                        env: spec.env,
+                        allowed_agents: allowed,
+                        hosts: spec.hosts,
+                        description: spec.desc,
+                        created: Some(created.unwrap_or_else(|| now.clone())),
+                        updated: Some(now),
+                    },
+                );
+                vault.save(path, pass)?;
+                let _ = audit::append(
+                    &self.paths.audit_file(),
+                    &AuditEntry::new(agent, if existed { "update" } else { "add" }, "ok").secret(&spec.name),
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Remove a secret and persist the change.
+    pub fn remove(&mut self, agent: &str, name: &str) -> Result<()> {
+        match &mut self.backend {
+            Backend::Daemon => {
+                let req = Request::Remove { agent: agent.to_string(), name: name.to_string() };
+                match client::query(&self.paths.socket_file(), &req)? {
+                    Some(Response::Ok) => Ok(()),
+                    Some(Response::NotFound) => bail!("secret '{name}' not found"),
+                    Some(Response::Error { message }) => bail!("{message}"),
+                    Some(Response::Locked) => bail!("daemon re-locked; restart `keep daemon`"),
+                    other => bail!("unexpected daemon response: {other:?}"),
+                }
+            }
+            Backend::Direct { vault, pass, path } => {
+                if vault.secrets.remove(name).is_none() {
+                    bail!("secret '{name}' not found");
+                }
+                vault.save(path, pass)?;
+                let _ = audit::append(
+                    &self.paths.audit_file(),
+                    &AuditEntry::new(agent, "rm", "ok").secret(name),
+                );
+                Ok(())
+            }
         }
     }
 
