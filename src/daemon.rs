@@ -39,17 +39,6 @@ impl State {
         self.loaded_mtime = None;
     }
 
-    /// Re-unlock the in-memory vault with the passphrase. Errors (wrong passphrase) leave
-    /// the daemon locked.
-    fn unlock(&mut self, pass: SecretString) -> std::result::Result<(), String> {
-        let v = Vault::load(&self.vault_path, &pass).map_err(|e| e.to_string())?;
-        self.loaded_mtime = std::fs::metadata(&self.vault_path).and_then(|m| m.modified()).ok();
-        self.vault = Some(v);
-        self.passphrase = Some(pass);
-        self.last_access = Instant::now();
-        Ok(())
-    }
-
     /// Reload the vault from disk if the file changed (and we still hold the passphrase).
     fn reload_if_changed(&mut self) -> Result<()> {
         let (Some(pass), true) = (self.passphrase.as_ref(), self.vault.is_some()) else {
@@ -158,26 +147,43 @@ fn handle_conn(stream: UnixStream, state: Arc<Mutex<State>>, own_uid: u32) -> Re
 fn dispatch(req: Request, state: &Arc<Mutex<State>>, peer_pid: Option<i32>) -> Response {
     let mut st = state.lock().unwrap();
 
-    // Ping/Status/Lock are always answerable.
+    // Ping/Status/Lock/Unlock are answerable regardless of lock state.
     match &req {
         Request::Ping => return Response::Pong,
         Request::Lock => {
             st.lock();
             return Response::Ok;
         }
-        Request::Unlock { passphrase } => {
-            if st.vault.is_some() {
-                return Response::Ok; // already unlocked
-            }
-            return match st.unlock(SecretString::from(passphrase.clone())) {
-                Ok(()) => Response::Ok,
-                Err(message) => Response::Error { message },
-            };
-        }
         Request::Status => {
             let unlocked = st.enforce_ttl();
             let count = st.vault.as_ref().map(|v| v.secrets.len()).unwrap_or(0);
             return Response::Status { unlocked, count };
+        }
+        Request::Unlock { passphrase } => {
+            if st.vault.is_some() {
+                return Response::Ok; // already unlocked
+            }
+            let pass = SecretString::from(passphrase.clone());
+            return match Vault::load(&st.vault_path, &pass) {
+                Ok(v) => {
+                    st.loaded_mtime = std::fs::metadata(&st.vault_path).and_then(|m| m.modified()).ok();
+                    st.vault = Some(v);
+                    st.passphrase = Some(pass);
+                    st.last_access = Instant::now();
+                    let _ = audit::append(
+                        &st.audit_path,
+                        &AuditEntry::new("cli", "unlock", "ok").pid(peer_pid),
+                    );
+                    Response::Ok
+                }
+                Err(e) => {
+                    let _ = audit::append(
+                        &st.audit_path,
+                        &AuditEntry::new("cli", "unlock", "denied").pid(peer_pid),
+                    );
+                    Response::Error { message: e.to_string() }
+                }
+            };
         }
         _ => {}
     }
@@ -229,7 +235,6 @@ fn dispatch(req: Request, state: &Arc<Mutex<State>>, peer_pid: Option<i32>) -> R
                         .map(|(name, s)| SecretMeta {
                             name: name.clone(),
                             env: s.env.clone(),
-                            allowed_agents: s.allowed_agents.clone(),
                             hosts: s.hosts.clone(),
                             description: s.description.clone(),
                             updated: s.updated.clone(),
@@ -255,7 +260,17 @@ fn dispatch(req: Request, state: &Arc<Mutex<State>>, peer_pid: Option<i32>) -> R
                     None => return Response::Error { message: "value required for a new secret".into() },
                 },
             };
-            let allowed = if allow.is_empty() { vec!["*".to_string()] } else { allow };
+            // Empty allow keeps the existing policy on an edit (the allow-list is hidden
+            // from metadata, so the TUI can't resend it); only a brand-new secret defaults
+            // to "*". This prevents an edit from silently widening access to everyone.
+            let allowed = if !allow.is_empty() {
+                allow
+            } else {
+                match vault.secrets.get(&name) {
+                    Some(s) => s.allowed_agents.clone(),
+                    None => vec!["*".to_string()],
+                }
+            };
             let existed = vault.secrets.contains_key(&name);
             vault.secrets.insert(
                 name.clone(),

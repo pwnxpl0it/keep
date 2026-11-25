@@ -122,16 +122,42 @@ pub fn list(paths: &Paths) -> Result<()> {
         println!("(no secrets)");
         return Ok(());
     }
-    println!("{:<20} {:<18} {:<16} {}", "NAME", "ENV", "AGENTS", "HOSTS");
+    println!("{:<20} {:<20} {}", "NAME", "ENV", "HOSTS");
     for s in secrets {
         let env = s.env.clone().unwrap_or_else(|| derive_env_name(&s.name));
-        println!(
-            "{:<20} {:<18} {:<16} {}",
-            s.name,
-            env,
-            s.allowed_agents.join(","),
-            s.hosts.join(",")
-        );
+        let hosts = if s.hosts.is_empty() { "—".to_string() } else { s.hosts.join(",") };
+        println!("{:<20} {:<20} {}", s.name, env, hosts);
+    }
+    println!("\n(allow-lists are policy; view them with `keep acl`)");
+    Ok(())
+}
+
+/// Show each secret's allow-list. This is **policy the user manages**, not information
+/// agents may read — so it always unlocks the vault directly with the passphrase and never
+/// goes through the daemon socket. An autonomous agent has no passphrase, so it cannot run
+/// this (the prompt fails with no tty), while `keep list` stays passphrase-free.
+pub fn acl(paths: &Paths) -> Result<()> {
+    let vault_path = paths.vault_file();
+    if !vault_path.exists() {
+        bail!("no vault found — run `keep init` first");
+    }
+    let pass = vault::obtain_passphrase(false)?;
+    let vault = Vault::load(&vault_path, &pass)?;
+    if vault.secrets.is_empty() {
+        println!("(no secrets)");
+        return Ok(());
+    }
+    let mut names: Vec<&String> = vault.secrets.keys().collect();
+    names.sort();
+    println!("{:<20} {}", "NAME", "ALLOWED AGENTS");
+    for name in names {
+        let s = &vault.secrets[name];
+        let scope = if s.allowed_agents.is_empty() || s.allowed_agents.iter().any(|a| a == "*") {
+            "* (any agent)".to_string()
+        } else {
+            s.allowed_agents.join(", ")
+        };
+        println!("{name:<20} {scope}");
     }
     Ok(())
 }
@@ -311,6 +337,163 @@ pub fn render(
     Ok(())
 }
 
+const MARK_START: &str = "<!-- keep:managed:start -->";
+const MARK_END: &str = "<!-- keep:managed:end -->";
+
+/// Default, embedded spark template for the agent instruction block. Overridable
+/// with `--template`. Placeholders: title, secrets, agent.
+const DEFAULT_AGENTS_TEMPLATE: &str = r#"## {{$title}}
+
+Credentials live in a local **keep** vault. The values never need to enter your
+context — and must not. To run a command that needs a credential, inject it into the
+child process instead of reading it:
+
+```sh
+keep exec --scope <name> -- <command>
+```
+
+For a tool that reads a credential from a config file, render the file from a template:
+
+```sh
+keep render <template> --scope <name> --out <path>
+```
+
+**Rules**
+- Use `keep exec` or `keep render`. Never run `keep get` — it prints the secret into your context.
+- Never echo, log, print, or commit a secret, and never paste one into a message or a file.
+- For git over HTTPS, auth is handled by keep's credential helper — just run `git` normally.
+
+**Available credentials** (names and env vars only; values stay encrypted in the vault):
+
+{{$secrets}}
+
+You are agent `{{$agent}}` (set it via the `KEEP_AGENT` environment variable). You can only
+read secrets scoped to you; requests for anything else are denied and recorded in the audit log.
+"#;
+
+/// Generate or update the managed instruction block in CLAUDE.md/AGENTS.md.
+pub fn agents(
+    paths: &Paths,
+    out: Option<std::path::PathBuf>,
+    stdout: bool,
+    template: Option<std::path::PathBuf>,
+    agent: Option<String>,
+) -> Result<()> {
+    let agent = agent_name(agent);
+    let resolver = Resolver::new(paths)?;
+    let metas = resolver.list()?;
+
+    let secrets_md = if metas.is_empty() {
+        "_No secrets stored yet. Add one with `keep add <name>`._".to_string()
+    } else {
+        // No scope/allow-list column: agents must not learn which `--as` names are
+        // permitted, or they could impersonate them. Policy is the user's, via `keep acl`.
+        let mut t = String::from("| secret | env var | hosts |\n|---|---|---|\n");
+        for m in &metas {
+            let env = m.env.clone().unwrap_or_else(|| derive_env_name(&m.name));
+            let hosts = if m.hosts.is_empty() { "—".to_string() } else { m.hosts.join(", ") };
+            t.push_str(&format!("| `{}` | `{}` | {} |\n", m.name, env, hosts));
+        }
+        t
+    };
+
+    let tmpl_str = match &template {
+        Some(p) => std::fs::read_to_string(p)
+            .with_context(|| format!("reading template {}", p.display()))?,
+        None => DEFAULT_AGENTS_TEMPLATE.to_string(),
+    };
+
+    let ctx = spark::Context::new()
+        .non_interactive()
+        .with_var("title", "Credentials — use `keep`")
+        .with_var("agent", agent.clone())
+        .with_var("secrets", secrets_md);
+    let tmpl = spark::Template {
+        info: None,
+        options: None,
+        files: Some(vec![spark::File::create("agents", tmpl_str)]),
+    };
+    let rendered = tmpl
+        .render(&ctx)
+        .map_err(|e| anyhow::anyhow!("rendering agent block failed: {e}"))?
+        .into_iter()
+        .next()
+        .map(|f| f.content)
+        .unwrap_or_default();
+
+    let date = chrono::Utc::now().format("%Y-%m-%d");
+    let block = format!(
+        "{MARK_START}\n<!-- Generated by `keep agents` on {date}. Edit the template, not this block. -->\n{}\n{MARK_END}",
+        rendered.trim_end()
+    );
+
+    let to_file = out.as_ref().filter(|_| !stdout);
+    match to_file {
+        Some(path) => {
+            let existing = std::fs::read_to_string(path).ok();
+            let merged = splice_managed(existing, &block);
+            write_atomic(path, merged.as_bytes())
+                .with_context(|| format!("writing {}", path.display()))?;
+            eprintln!("keep: updated the managed block in {}", path.display());
+        }
+        None => {
+            println!("{block}");
+        }
+    }
+    Ok(())
+}
+
+/// Insert `block` into `existing` between the managed markers: replace the region if
+/// present, append it otherwise, or create a fresh document when there is no file.
+fn splice_managed(existing: Option<String>, block: &str) -> String {
+    match existing {
+        Some(text) => {
+            if let (Some(s), Some(e)) = (text.find(MARK_START), text.find(MARK_END)) {
+                if e >= s {
+                    let end = e + MARK_END.len();
+                    return format!("{}{}{}", &text[..s], block, &text[end..]);
+                }
+            }
+            let sep = if text.ends_with('\n') { "\n" } else { "\n\n" };
+            format!("{text}{sep}{block}\n")
+        }
+        None => format!("{block}\n"),
+    }
+}
+
+/// Write `bytes` to `path` atomically: write a sibling temp file, fsync, then rename over
+/// the target. A crash or full disk can never leave a half-written (truncated) document —
+/// the old file stays intact until the rename swaps the complete one in. Unlike the vault
+/// writer this keeps normal (umask) permissions, since these are user-readable docs like
+/// `CLAUDE.md`/`AGENTS.md`, often checked into git — and preserves the target's existing
+/// mode when it already exists.
+fn write_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(d) = dir {
+        std::fs::create_dir_all(d).ok();
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".keep-tmp");
+    let tmp = path.with_file_name(name);
+
+    {
+        let mut f = std::fs::File::create(&tmp)
+            .with_context(|| format!("creating temp file {}", tmp.display()))?;
+        f.write_all(bytes).context("writing temp file")?;
+        f.sync_all().ok();
+    }
+    #[cfg(unix)]
+    if let Ok(meta) = std::fs::metadata(path) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(meta.permissions().mode()));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("renaming into {}", path.display()));
+    }
+    Ok(())
+}
+
 pub fn audit_view(paths: &Paths, tail: Option<usize>) -> Result<()> {
     let path = paths.audit_file();
     if !path.exists() {
@@ -351,6 +534,25 @@ pub fn lock(paths: &Paths) -> Result<()> {
             println!("No daemon running; nothing to lock.");
             Ok(())
         }
+        other => bail!("unexpected daemon response: {other:?}"),
+    }
+}
+
+pub fn unlock(paths: &Paths) -> Result<()> {
+    use age::secrecy::ExposeSecret;
+    // Require a running daemon — unlock only makes sense against one.
+    match client::query(&paths.socket_file(), &Request::Ping).ok().flatten() {
+        Some(Response::Pong) => {}
+        _ => bail!("no daemon running — start it with `keep daemon`"),
+    }
+    let pass = vault::obtain_passphrase(false)?;
+    let req = Request::Unlock { passphrase: pass.expose_secret().to_string() };
+    match client::query(&paths.socket_file(), &req)? {
+        Some(Response::Ok) => {
+            println!("Vault unlocked.");
+            Ok(())
+        }
+        Some(Response::Error { message }) => bail!("unlock failed: {message}"),
         other => bail!("unexpected daemon response: {other:?}"),
     }
 }

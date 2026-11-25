@@ -43,7 +43,9 @@ impl Form {
                 m.name.clone(),
                 m.env.clone().unwrap_or_else(|| derive_env_name(&m.name)),
                 m.hosts.join(", "),
-                m.allowed_agents.join(", "),
+                // The allow-list is policy, hidden from metadata — can't prefill it. Left
+                // blank, the edit keeps the existing policy; type here only to change it.
+                String::new(),
                 String::new(),
             ],
             idx: 0,
@@ -56,7 +58,6 @@ const GREEN: Color = Color::Rgb(0x3f, 0xb9, 0x50);
 const RED: Color = Color::Rgb(0xf0, 0x54, 0x4a);
 const WARN: Color = Color::Rgb(0xe3, 0xb3, 0x41);
 const KEY: Color = Color::Rgb(0x5e, 0xc8, 0xd8);
-const MAG: Color = Color::Rgb(0xb5, 0x7e, 0xdc);
 const DIM: Color = Color::Rgb(0x6b, 0x7a, 0x8a);
 const BORDER: Color = Color::Rgb(0x2b, 0x3a, 0x49);
 
@@ -769,7 +770,7 @@ fn draw_detail(f: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::raw(""));
         lines.push(kv("env", Span::styled(env, Style::new().fg(Color::Gray))));
         lines.push(kv("hosts", Span::styled(if s.hosts.is_empty() { "—".into() } else { s.hosts.join(", ") }, Style::new().fg(Color::Gray))));
-        lines.push(kv("allow", Span::styled(s.allowed_agents.join(", "), Style::new().fg(MAG))));
+        // The allow-list is policy, not metadata — deliberately not shown here (see `keep acl`).
         if let Some(d) = &s.description {
             lines.push(kv("desc", Span::styled(d.clone(), Style::new().fg(Color::Gray))));
         }

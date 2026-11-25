@@ -39,6 +39,15 @@ impl Env {
     }
 }
 
+/// Kills the daemon child on drop so a panicking test never leaks it.
+struct DaemonGuard(std::process::Child);
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 fn init_with_github(env: &Env) {
     assert!(env.run(&["init"], None).0, "init failed");
     let (ok, _, err) = env.run(
@@ -46,6 +55,58 @@ fn init_with_github(env: &Env) {
         Some("ghp_TESTVALUE"),
     );
     assert!(ok, "add failed: {err}");
+}
+
+#[test]
+fn daemon_lock_unlock_cycle() {
+    let env = Env::new();
+    init_with_github(&env);
+
+    let child = env
+        .cmd()
+        .args(["daemon", "--ttl", "300"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _guard = DaemonGuard(child);
+
+    // Wait until the daemon is listening ("daemon: running", not "not running").
+    let mut up = false;
+    for _ in 0..50 {
+        if env.run(&["status"], None).1.contains("daemon: running") {
+            up = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(up, "daemon did not start");
+    assert!(env.run(&["status"], None).1.contains("unlocked"), "should start unlocked");
+
+    // Lock it.
+    assert!(env.run(&["lock"], None).0);
+    assert!(!env.run(&["status"], None).1.contains("unlocked"), "should be locked");
+
+    // Wrong passphrase is rejected and leaves it locked.
+    let bad = Command::new(env!("CARGO_BIN_EXE_keep"))
+        .env("KEEP_HOME", env.dir.path())
+        .env("KEEP_PASSPHRASE", "WRONG")
+        .arg("unlock")
+        .output()
+        .unwrap();
+    assert!(!bad.status.success(), "wrong passphrase must not unlock");
+    assert!(!env.run(&["status"], None).1.contains("unlocked"), "still locked after bad attempt");
+
+    // Correct passphrase re-unlocks without a restart.
+    let (ok, _, err) = env.run(&["unlock"], None);
+    assert!(ok, "unlock failed: {err}");
+    assert!(env.run(&["status"], None).1.contains("unlocked"), "should be unlocked again");
+
+    // And reads work again through the same daemon.
+    let (gok, gout, _) = env.run(&["get", "github", "--as", "claude"], None);
+    assert!(gok);
+    assert_eq!(gout, "ghp_TESTVALUE");
 }
 
 #[test]
@@ -66,6 +127,67 @@ fn list_never_prints_value() {
     assert!(ok);
     assert!(out.contains("github"));
     assert!(!out.contains("ghp_TESTVALUE"), "list leaked the secret value");
+}
+
+/// Add a secret whose allow-list contains a distinctive sentinel, so we can assert the
+/// allow-list never appears in agent-facing output but does appear in `keep acl`.
+fn add_sentinel(env: &Env) {
+    let (ok, _, err) = env.run(
+        &["add", "db", "--env", "DB_URL", "--allow", "zz-sentinel-agent"],
+        Some("postgres://x"),
+    );
+    assert!(ok, "add sentinel failed: {err}");
+}
+
+#[test]
+fn list_hides_the_allow_list() {
+    let env = Env::new();
+    init_with_github(&env);
+    add_sentinel(&env);
+    let (ok, out, _) = env.run(&["list"], None);
+    assert!(ok);
+    // Names and env are shown...
+    assert!(out.contains("github") && out.contains("db"));
+    // ...but the allow-list must never be: it's an impersonation recipe.
+    assert!(!out.contains("zz-sentinel-agent"), "list leaked the allow-list");
+}
+
+#[test]
+fn agents_block_hides_the_allow_list() {
+    let env = Env::new();
+    init_with_github(&env);
+    add_sentinel(&env);
+    let doc = env.dir.path().join("AGENTS.md");
+    let (ok, _, err) = env.run(&["agents", "--out", doc.to_str().unwrap(), "--as", "claude"], None);
+    assert!(ok, "agents failed: {err}");
+    let body = std::fs::read_to_string(&doc).unwrap();
+    assert!(body.contains("DB_URL"), "metadata should still be listed");
+    assert!(!body.contains("zz-sentinel-agent"), "agents block leaked the allow-list");
+    assert!(!body.to_lowercase().contains("| scope |"), "scope column should be gone");
+}
+
+#[test]
+fn acl_shows_the_allow_list_with_the_passphrase() {
+    let env = Env::new();
+    init_with_github(&env);
+    add_sentinel(&env);
+    let (ok, out, err) = env.run(&["acl"], None);
+    assert!(ok, "acl failed: {err}");
+    // The user, who holds the passphrase, sees the policy here and nowhere else.
+    assert!(out.contains("zz-sentinel-agent"), "acl should show the allow-list");
+    assert!(out.contains("db") && out.contains("github"));
+}
+
+#[test]
+fn acl_requires_the_key() {
+    let env = Env::new();
+    init_with_github(&env);
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_keep"));
+    cmd.env("KEEP_HOME", env.dir.path())
+        .env("KEEP_PASSPHRASE", "WRONG")
+        .args(["acl"]);
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success(), "acl must require the correct passphrase");
 }
 
 #[test]
@@ -129,6 +251,55 @@ fn render_fills_from_vault_and_fails_on_missing() {
         None,
     );
     assert!(!ok2, "render should fail on unknown placeholder");
+}
+
+#[test]
+fn agents_block_is_generated_and_idempotent() {
+    let env = Env::new();
+    init_with_github(&env);
+    let doc = env.dir.path().join("AGENTS.md");
+    std::fs::write(&doc, "# My project\n\nSome existing notes.\n").unwrap();
+
+    let (ok, _, err) = env.run(&["agents", "--out", doc.to_str().unwrap(), "--as", "claude"], None);
+    assert!(ok, "agents failed: {err}");
+    let body = std::fs::read_to_string(&doc).unwrap();
+
+    // Preserves existing content, adds a marked block with usage + metadata, no values.
+    assert!(body.contains("# My project"), "existing content lost");
+    assert!(body.contains("<!-- keep:managed:start -->"));
+    assert!(body.contains("<!-- keep:managed:end -->"));
+    assert!(body.contains("keep exec"), "missing the golden-rule guidance");
+    assert!(body.contains("GITHUB_TOKEN"), "missing secret metadata");
+    assert!(body.contains("agent `claude`"));
+    assert!(!body.contains("ghp_TESTVALUE"), "agents block leaked a secret value");
+
+    // Re-running replaces the region in place (exactly one marker pair).
+    env.run(&["agents", "--out", doc.to_str().unwrap(), "--as", "claude"], None);
+    let body2 = std::fs::read_to_string(&doc).unwrap();
+    assert_eq!(body2.matches("<!-- keep:managed:start -->").count(), 1, "block duplicated on re-run");
+    assert!(body2.contains("# My project"));
+}
+
+#[test]
+fn agents_preserves_file_mode_and_leaves_no_temp() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    init_with_github(&env);
+    let doc = env.dir.path().join("AGENTS.md");
+    std::fs::write(&doc, "# Doc\n").unwrap();
+    std::fs::set_permissions(&doc, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let (ok, _, err) = env.run(&["agents", "--out", doc.to_str().unwrap(), "--as", "claude"], None);
+    assert!(ok, "agents failed: {err}");
+
+    // The managed write keeps the document's normal (0644) mode — not the vault's 0600.
+    let mode = std::fs::metadata(&doc).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o644, "agents changed the document's permissions to {mode:o}");
+
+    // The atomic temp file must not be left behind next to the target.
+    assert!(!env.dir.path().join("AGENTS.md.keep-tmp").exists(), "temp file leaked");
+    let body = std::fs::read_to_string(&doc).unwrap();
+    assert!(body.contains("# Doc") && body.contains("<!-- keep:managed:start -->"));
 }
 
 #[test]

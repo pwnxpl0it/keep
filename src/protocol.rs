@@ -13,7 +13,7 @@ pub enum Request {
     Ping,
     /// Drop the in-memory vault (re-lock).
     Lock,
-    /// Re-unlock the in-memory vault with the passphrase (reverse of `Lock`).
+    /// Re-unlock a running daemon by loading the vault with this passphrase.
     Unlock { passphrase: String },
     /// Report unlocked state and secret count.
     Status,
@@ -52,11 +52,15 @@ pub enum Response {
     Error { message: String },
 }
 
+/// Non-sensitive descriptors returned to any caller (including over the socket).
+///
+/// The allow-list is deliberately **absent**: since `--as <agent>` is advisory, exposing
+/// which agents a secret permits would hand any agent the exact name to impersonate.
+/// Policy is viewed only through `keep acl`, which requires a direct passphrase unlock.
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct SecretMeta {
     pub name: String,
     pub env: Option<String>,
-    pub allowed_agents: Vec<String>,
     pub hosts: Vec<String>,
     pub description: Option<String>,
     pub updated: Option<String>,

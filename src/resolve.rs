@@ -117,7 +117,6 @@ impl<'a> Resolver<'a> {
                 .map(|(name, s)| SecretMeta {
                     name: name.clone(),
                     env: s.env.clone(),
-                    allowed_agents: s.allowed_agents.clone(),
                     hosts: s.hosts.clone(),
                     description: s.description.clone(),
                     updated: s.updated.clone(),
@@ -158,7 +157,18 @@ impl<'a> Resolver<'a> {
                         .map(|s| s.value.clone())
                         .ok_or_else(|| anyhow::anyhow!("value required for a new secret"))?,
                 };
-                let allowed = if spec.allow.is_empty() { vec!["*".to_string()] } else { spec.allow };
+                // Empty allow keeps the existing policy on an edit; only a new secret
+                // defaults to "*". (The allow-list is hidden from metadata, so an edit
+                // can't resend it — don't let that silently widen access.)
+                let allowed = if !spec.allow.is_empty() {
+                    spec.allow
+                } else {
+                    vault
+                        .secrets
+                        .get(&spec.name)
+                        .map(|s| s.allowed_agents.clone())
+                        .unwrap_or_else(|| vec!["*".to_string()])
+                };
                 let existed = vault.secrets.contains_key(&spec.name);
                 vault.secrets.insert(
                     spec.name.clone(),

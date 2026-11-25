@@ -24,7 +24,10 @@ another.
 - **No plaintext sprawl** — `keep exec` injects a secret into a single child process's
   environment; it never lands in your interactive shell, history, or on disk.
 - **Scoping** — each secret declares which agents may read it, bounding the blast radius
-  of a *misconfigured* (not malicious) agent.
+  of a *misconfigured* (not malicious) agent. The allow-list is **policy you manage, not
+  data agents see**: since `--as <agent>` is advisory, exposing which names are permitted
+  would just tell an agent what to impersonate. So `list`/`agents`/the socket never reveal
+  it — only `keep acl`, behind the passphrase, does. Agents experience it only as allow/deny.
 - **Audit** — every access (granted, denied, not-found) is logged with timestamp, agent,
   pid, secret name, and result. Values are never logged.
 - **Cross-user & at-rest-theft defense** — the socket is `0600` and peer UID is checked
@@ -44,7 +47,7 @@ cargo build --release && cp target/release/keep ~/.local/bin/
 keep init                                   # create the vault, set a master passphrase
 printf '%s' ghp_xxx | keep add github \
     --env GITHUB_TOKEN --host github.com --allow claude,ci
-keep list                                   # names + metadata only, never values
+keep list                                   # names + metadata only, never values or allow-lists
 ```
 
 ## How a secret reaches a process
@@ -80,6 +83,25 @@ keep render templates/npmrc.tmpl --scope npm --stdout                 # or to st
 Placeholders resolve by the secret's name (`{{$npm}}`) or its env name (`{{$NPM_TOKEN}}`).
 An unknown placeholder fails loudly. The clipboard output target is compiled out.
 
+## Onboarding agents
+
+Agents should **never read a secret into their context** — that leaks it to the model
+provider, the transcript, and logs. The rule is: inject the credential into the child
+process with `keep exec` (or a config file with `keep render`); never `keep get`.
+
+`keep agents` generates a managed instruction block (from vault metadata — never values)
+for `CLAUDE.md`, `AGENTS.md`, or `.cursor/rules`. It's rendered through a built-in spark
+template you can override with `--template`, and written between markers so re-runs update
+in place without touching the rest of the file.
+
+```sh
+keep agents --as claude --out AGENTS.md    # insert/update the managed block in place
+keep agents --stdout                        # print it instead
+```
+
+Set `KEEP_AGENT=<name>` in each agent's environment so every call is attributed and scoped
+automatically; scope secrets to those names with `keep add --allow <name>`.
+
 ## Git credential helper
 
 ```sh
@@ -99,6 +121,7 @@ the passphrase directly.
 keep daemon --ttl 900        # unlock once; re-lock after 15 min idle
 keep status                  # running / unlocked / secret count
 keep lock                    # drop the in-memory vault now
+keep unlock                  # re-unlock a running daemon (prompts) — no restart
 ```
 
 ### systemd user unit
@@ -152,14 +175,17 @@ Keys: `↑↓`/`jk` nav · `⏎` reveal · `c` copy · `e` exec · `a` add · `E
 | `keep init` | create the encrypted vault |
 | `keep add <name> [--env E] [--host H]... [--allow a,b] [--desc ...]` | add/update a secret (value from stdin or no-echo prompt) |
 | `keep get <name> [--as agent]` | print a value to stdout |
-| `keep list` | list names + metadata (never values) |
+| `keep list` | list names + metadata (never values or allow-lists) |
+| `keep acl` | show each secret's allow-list — policy; needs the passphrase, never the daemon |
 | `keep rm <name>` | remove a secret |
 | `keep exec [--as a] --scope n,m -- <cmd>` | run a command with secrets in the child env only |
 | `keep env <names...> [--as a]` | print `export VAR=...` lines (whole-shell load) |
 | `keep render <tmpl> --scope n [--as a] [--out f \| --stdout]` | fill a template from the vault |
+| `keep agents [--out f] [--as a] [--template t]` | generate/update the agent instruction block |
 | `keep git-credential <get\|store\|erase>` | git credential helper protocol |
 | `keep daemon [--ttl secs]` | run the broker daemon |
-| `keep lock` / `keep status` | drop in-memory vault / show state |
+| `keep lock` / `keep unlock` | drop / re-load the daemon's in-memory vault |
+| `keep status` | show daemon/vault state |
 | `keep audit [--tail N]` | view the audit log |
 | `keep tui` | terminal dashboard (browse, reveal, lock, live audit) |
 
