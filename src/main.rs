@@ -57,6 +57,8 @@ enum Cmd {
     List,
     /// Show each secret's allow-list (policy). Requires the passphrase; never via the daemon.
     Acl,
+    /// Rebuild the public metadata index from the vault (if missing or stale).
+    Reindex,
     /// Remove a secret.
     Rm { name: String },
     /// Run a command with secrets injected as env vars into the child only.
@@ -147,6 +149,7 @@ fn run() -> Result<()> {
         Cmd::Get { name, agent } => commands::get(&paths, name, agent),
         Cmd::List => commands::list(&paths),
         Cmd::Acl => commands::acl(&paths),
+        Cmd::Reindex => commands::reindex(&paths),
         Cmd::Rm { name } => commands::rm(&paths, name),
         Cmd::Exec { agent, scope, cmd } => commands::exec(&paths, agent, scope, cmd),
         Cmd::Env { names, agent } => commands::env(&paths, names, agent),

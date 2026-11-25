@@ -97,6 +97,48 @@ impl Vault {
         let bytes = self.encrypt(passphrase)?;
         write_private_atomic(path, &bytes)
     }
+
+    /// Derive the public index: non-sensitive descriptors only. It reuses `SecretMeta`,
+    /// which has no `value` or `allowed_agents` field, so the index *cannot* carry a secret
+    /// or an allow-list — the compiler enforces it.
+    pub fn public_index(&self) -> PublicIndex {
+        PublicIndex {
+            version: 1,
+            secrets: self
+                .secrets
+                .iter()
+                .map(|(name, s)| crate::protocol::SecretMeta {
+                    name: name.clone(),
+                    env: s.env.clone(),
+                    hosts: s.hosts.clone(),
+                    description: s.description.clone(),
+                    updated: s.updated.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The on-disk public metadata index (`vault.index.json`).
+#[derive(Serialize, Deserialize, Debug, Default)]
+pub struct PublicIndex {
+    pub version: u32,
+    pub secrets: Vec<crate::protocol::SecretMeta>,
+}
+
+/// Write the public index atomically. Kept 0600 like the vault: the descriptors are
+/// low-sensitivity, but there's no reason to make them world-readable. Same-user processes
+/// (including agents) can still read it, which is what lets metadata commands skip the key.
+pub fn write_public_index(path: &Path, index: &PublicIndex) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(index).context("serializing public index")?;
+    write_private_atomic(path, &bytes)
+}
+
+/// Read the public index, if present.
+pub fn read_public_index(path: &Path) -> Result<PublicIndex> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("reading index {}", path.display()))?;
+    serde_json::from_slice(&bytes).context("parsing public index")
 }
 
 /// Write `bytes` to `path` atomically (temp file + rename), 0600 on the created file.

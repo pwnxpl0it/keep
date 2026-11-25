@@ -48,6 +48,24 @@ impl Drop for DaemonGuard {
     }
 }
 
+/// Run with NO passphrase available and no tty, to prove a command needs neither.
+fn run_no_passphrase(env: &Env, args: &[&str]) -> (bool, String, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_keep"));
+    cmd.env("KEEP_HOME", env.dir.path())
+        .env_remove("KEEP_PASSPHRASE")
+        .env_remove("GITHUB_TOKEN")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = cmd.output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
 fn init_with_github(env: &Env) {
     assert!(env.run(&["init"], None).0, "init failed");
     let (ok, _, err) = env.run(
@@ -137,6 +155,59 @@ fn add_sentinel(env: &Env) {
         Some("postgres://x"),
     );
     assert!(ok, "add sentinel failed: {err}");
+}
+
+#[test]
+fn metadata_commands_need_no_passphrase() {
+    let env = Env::new();
+    init_with_github(&env); // init + add write the public index
+
+    // With no passphrase and no tty, metadata commands still work (index-backed).
+    let (ok, out, err) = run_no_passphrase(&env, &["list"]);
+    assert!(ok, "list needed the passphrase: {err}");
+    assert!(out.contains("github"));
+
+    let (ok, out, err) = run_no_passphrase(&env, &["status"]);
+    assert!(ok, "status needed the passphrase: {err}");
+    assert!(out.contains("secrets: 1"), "status should report the count from the index: {out}");
+
+    let doc = env.dir.path().join("AGENTS.md");
+    let (ok, _, err) =
+        run_no_passphrase(&env, &["agents", "--out", doc.to_str().unwrap(), "--as", "claude"]);
+    assert!(ok, "agents needed the passphrase: {err}");
+    assert!(std::fs::read_to_string(&doc).unwrap().contains("GITHUB_TOKEN"));
+
+    // A value-reading command still requires the key.
+    let (ok, _, _) = run_no_passphrase(&env, &["get", "github", "--as", "claude"]);
+    assert!(!ok, "get must still require the passphrase");
+}
+
+#[test]
+fn index_excludes_values_and_allow_lists() {
+    let env = Env::new();
+    init_with_github(&env); // value ghp_TESTVALUE, allow claude,git
+    let idx = std::fs::read_to_string(env.dir.path().join("data").join("vault.index.json")).unwrap();
+    assert!(idx.contains("github") && idx.contains("GITHUB_TOKEN"), "descriptors missing");
+    assert!(!idx.contains("ghp_TESTVALUE"), "index leaked the value");
+    // 'claude' is an allowed agent and appears nowhere in the descriptors.
+    assert!(!idx.contains("claude"), "index leaked the allow-list");
+}
+
+#[test]
+fn reindex_rebuilds_a_missing_index() {
+    let env = Env::new();
+    init_with_github(&env);
+    let idx = env.dir.path().join("data").join("vault.index.json");
+    std::fs::remove_file(&idx).unwrap();
+
+    // Without the index AND without the key, metadata can't be rebuilt.
+    assert!(!run_no_passphrase(&env, &["list"]).0, "list without index or key should fail");
+
+    // reindex (with the passphrase) rebuilds it, and list is key-free again.
+    assert!(env.run(&["reindex"], None).0, "reindex failed");
+    assert!(idx.exists());
+    let (ok, out, _) = run_no_passphrase(&env, &["list"]);
+    assert!(ok && out.contains("github"));
 }
 
 #[test]

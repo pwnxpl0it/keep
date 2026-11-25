@@ -3,11 +3,48 @@
 use crate::audit::{self, AuditEntry};
 use crate::client;
 use crate::config::Paths;
-use crate::protocol::{Request, Response};
+use crate::protocol::{Request, Response, SecretMeta};
 use crate::resolve::{GetOutcome, Resolver};
 use crate::vault::{self, derive_env_name, Secret, Vault};
 use anyhow::{bail, Context, Result};
 use std::io::{IsTerminal, Read, Write};
+
+/// Load secret metadata for the passphrase-free commands (`list`, `agents`, `status`).
+///
+/// Prefers the cleartext public index — so no passphrase or daemon is needed. If the index
+/// is missing (e.g. a vault created before indexing), it falls back to an authoritative
+/// source (daemon or a one-time direct unlock), then caches the result as the index so the
+/// next call is key-free. The result never contains values or allow-lists by construction.
+fn load_metadata(paths: &Paths) -> Result<Vec<SecretMeta>> {
+    let index_path = paths.index_file();
+    if let Ok(index) = vault::read_public_index(&index_path) {
+        return Ok(index.secrets);
+    }
+    // No usable index: rebuild it once from an authoritative source.
+    let secrets = Resolver::new(paths)?.list()?;
+    let index = vault::PublicIndex { version: 1, secrets: secrets.clone() };
+    let _ = vault::write_public_index(&index_path, &index); // best-effort cache
+    Ok(secrets)
+}
+
+/// Rewrite the public index from the authoritative vault. Called after every mutation.
+fn sync_index(paths: &Paths, vault: &Vault) {
+    let _ = vault::write_public_index(&paths.index_file(), &vault.public_index());
+}
+
+/// Rebuild the public index from the vault (recovery if it's missing or stale). Needs the
+/// passphrase, since it reads the authoritative vault directly.
+pub fn reindex(paths: &Paths) -> Result<()> {
+    let vault_path = paths.vault_file();
+    if !vault_path.exists() {
+        bail!("no vault found — run `keep init` first");
+    }
+    let pass = vault::obtain_passphrase(false)?;
+    let vault = Vault::load(&vault_path, &pass)?;
+    vault::write_public_index(&paths.index_file(), &vault.public_index())?;
+    println!("Rebuilt the public index ({} secrets) at {}", vault.secrets.len(), paths.index_file().display());
+    Ok(())
+}
 
 /// Resolve the effective agent identity for a request.
 pub fn agent_name(explicit: Option<String>) -> String {
@@ -26,6 +63,7 @@ pub fn init(paths: &Paths) -> Result<()> {
     let pass = vault::obtain_passphrase(true)?;
     let vault = Vault::new();
     vault.save(&vault_path, &pass)?;
+    sync_index(paths, &vault);
     println!("Initialized empty vault at {}", vault_path.display());
     Ok(())
 }
@@ -72,6 +110,7 @@ pub fn add(
         },
     );
     vault.save(&vault_path, &pass)?;
+    sync_index(paths, &vault);
     let _ = audit::append(
         &paths.audit_file(),
         &AuditEntry::new("cli", if existed { "update" } else { "add" }, "ok").secret(&name),
@@ -116,8 +155,7 @@ pub fn get(paths: &Paths, name: String, agent: Option<String>) -> Result<()> {
 }
 
 pub fn list(paths: &Paths) -> Result<()> {
-    let resolver = Resolver::new(paths)?;
-    let secrets = resolver.list()?;
+    let secrets = load_metadata(paths)?;
     if secrets.is_empty() {
         println!("(no secrets)");
         return Ok(());
@@ -173,6 +211,7 @@ pub fn rm(paths: &Paths, name: String) -> Result<()> {
         bail!("secret '{name}' not found");
     }
     vault.save(&vault_path, &pass)?;
+    sync_index(paths, &vault);
     let _ = audit::append(&paths.audit_file(), &AuditEntry::new("cli", "rm", "ok").secret(&name));
     println!("Removed '{name}'");
     Ok(())
@@ -380,8 +419,7 @@ pub fn agents(
     agent: Option<String>,
 ) -> Result<()> {
     let agent = agent_name(agent);
-    let resolver = Resolver::new(paths)?;
-    let metas = resolver.list()?;
+    let metas = load_metadata(paths)?;
 
     let secrets_md = if metas.is_empty() {
         "_No secrets stored yet. Add one with `keep add <name>`._".to_string()
@@ -592,10 +630,18 @@ pub fn status(paths: &Paths) -> Result<()> {
         }
         None => {
             let v = paths.vault_file();
-            println!(
-                "daemon: not running\nvault:  {}",
-                if v.exists() { "present (locked)" } else { "absent (run `keep init`)" }
-            );
+            if !v.exists() {
+                println!("daemon: not running\nvault:  absent (run `keep init`)");
+                return Ok(());
+            }
+            // Report the count from the public index — no passphrase needed.
+            match vault::read_public_index(&paths.index_file()) {
+                Ok(index) => println!(
+                    "daemon: not running\nvault:  present (locked)\nsecrets: {} (from public index)",
+                    index.secrets.len()
+                ),
+                Err(_) => println!("daemon: not running\nvault:  present (locked)"),
+            }
             Ok(())
         }
         other => bail!("unexpected daemon response: {other:?}"),
