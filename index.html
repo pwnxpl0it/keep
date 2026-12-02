@@ -312,7 +312,7 @@
         <div class="card col-3 reveal">
           <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2"><path d="M12 2 4 6v6c0 5 3.5 8 8 10 4.5-2 8-5 8-10V6l-8-4Z"/><path d="m9 12 2 2 4-4"/></svg></div>
           <h3>per-agent scoping</h3>
-          <p>Each secret declares which agents may read it. A misconfigured agent gets only what it's scoped for — everything else is denied and recorded.</p>
+          <p>Each secret declares which agents may read it — and the allow-list is never shown to agents, so one can't learn whose name to impersonate. Out-of-scope requests are denied and recorded; you review policy with <code>keep acl</code>.</p>
         </div>
         <div class="card col-2 reveal">
           <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2"><path d="M4 4h16v4H4zM4 10h16v4H4zM4 16h16v4H4z"/></svg></div>
@@ -322,12 +322,12 @@
         <div class="card col-2 reveal">
           <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg></div>
           <h3>unlock-once daemon</h3>
-          <p>A background daemon holds the vault in memory behind a <code>0600</code> socket with an <code>SO_PEERCRED</code> uid check, and re-locks on idle.</p>
+          <p>A background daemon holds the vault in memory behind a <code>0600</code> socket with an <code>SO_PEERCRED</code> uid check, and re-locks after idle. Re-open it without a restart via <code>keep unlock</code>.</p>
         </div>
         <div class="card col-2 reveal">
           <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2"><path d="M4 17l6-6-6-6M12 19h8"/></svg></div>
           <h3>terminal dashboard</h3>
-          <p>Browse, reveal, copy, exec, add and edit from a keyboard-driven TUI — <code>keep tui</code>.</p>
+          <p>Browse, reveal, copy, exec, add, edit and lock/unlock from a keyboard-driven TUI — <code>keep tui</code>.</p>
         </div>
 
         <div class="card feature-wide col-6 reveal">
@@ -390,6 +390,8 @@
           <li><span class="tick">✓</span><span><b>Encryption at rest</b> — one age-encrypted vault, not plaintext dotfiles.</span></li>
           <li><span class="tick">✓</span><span><b>No plaintext sprawl</b> — <code style="font-family:var(--mono);color:var(--cyan)">exec</code> injects only into a child; never disk or history.</span></li>
           <li><span class="tick">✓</span><span><b>Scoping</b> — bounds the blast radius of a misconfigured agent.</span></li>
+          <li><span class="tick">✓</span><span><b>No easy impersonation</b> — agents never see the allow-list, so they can't borrow another's <code style="font-family:var(--mono);color:var(--cyan)">--as</code> name; policy is viewed only via <code style="font-family:var(--mono);color:var(--cyan)">keep acl</code>, behind the passphrase.</span></li>
+          <li><span class="tick">✓</span><span><b>Key-free metadata</b> — <code style="font-family:var(--mono);color:var(--cyan)">list</code> / <code style="font-family:var(--mono);color:var(--cyan)">agents</code> / <code style="font-family:var(--mono);color:var(--cyan)">status</code> read a public index, so routine ops never touch the passphrase — and never expose a value or the allow-list.</span></li>
           <li><span class="tick">✓</span><span><b>Audit</b> — every access logged: who, what, when, result.</span></li>
           <li><span class="tick">✓</span><span><b>Cross-user &amp; theft defense</b> — <code style="font-family:var(--mono);color:var(--cyan)">0600</code> socket, peer-uid check, encrypted file.</span></li>
         </ul>
@@ -490,6 +492,13 @@
       [
         ['prompt', '$ ', false], ['cmd', 'keep get github --as scraper', true],
         ['no', '\n  error: access denied — agent \'scraper\' not permitted', false],
+      ],
+      [
+        ['prompt', '$ ', false], ['cmd', 'keep acl', true],
+        ['out', '\n  NAME     ALLOWED AGENTS', false],
+        ['out', '\n  github   ', false], ['ok', 'claude, ci', false],
+        ['out', '\n  npm      ', false], ['ok', 'ci', false],
+        ['out', '\n  (policy — never shown to agents)', false],
       ],
       [
         ['prompt', '$ ', false], ['cmd', 'keep audit --tail 3', true],
