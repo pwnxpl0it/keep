@@ -290,7 +290,13 @@ pub fn git_credential(paths: &Paths, action: String) -> Result<()> {
     let Some(host) = host else {
         return Ok(()); // nothing to match; let git try other helpers
     };
-    let _ = protocol;
+    // Only serve credentials for the documented HTTPS transport. Git keys a credential by
+    // protocol *and* host; answering an `http://` (or any non-TLS) request with an https
+    // token would let a long-lived secret be sent as cleartext HTTP Basic auth. Decline
+    // anything that isn't https so git silently falls back to its other helpers.
+    if protocol.as_deref() != Some("https") {
+        return Ok(());
+    }
 
     let resolver = Resolver::new(paths)?;
     let secrets = resolver.list()?;

@@ -386,3 +386,21 @@ fn audit_records_access() {
     // Audit must never contain the secret value.
     assert!(!out.contains("ghp_TESTVALUE"), "audit leaked secret value");
 }
+
+#[test]
+fn git_credential_serves_https_only() {
+    let env = Env::new();
+    init_with_github(&env);
+
+    // https (the documented transport): the helper returns the token.
+    let (ok, out, err) = env.run(&["git-credential", "get"], Some("protocol=https\nhost=github.com\n\n"));
+    assert!(ok, "https get failed: {err}");
+    assert!(out.contains("username=x-access-token"), "https missing username: {out}");
+    assert!(out.contains("password=ghp_TESTVALUE"), "https should serve the token: {out}");
+
+    // http (cleartext): the helper must decline so the token is never sent in the clear.
+    let (ok, out, err) = env.run(&["git-credential", "get"], Some("protocol=http\nhost=github.com\n\n"));
+    assert!(ok, "http get should still exit 0 (silent fallback): {err}");
+    assert!(!out.contains("password"), "http must not receive a credential: {out}");
+    assert!(!out.contains("ghp_TESTVALUE"), "http leaked the secret value: {out}");
+}
