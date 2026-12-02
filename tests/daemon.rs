@@ -135,6 +135,44 @@ fn vault_relocks_on_its_own_while_idle() {
 }
 
 #[test]
+fn oversized_request_is_rejected_and_daemon_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    setup_vault(dir.path());
+    let (mut child, sock, _log) = start_daemon(dir.path(), 900);
+
+    // Send a request far larger than the 1 MiB cap with no newline. The write runs in its
+    // own thread so that once the daemon stops reading (and closes the connection) a
+    // blocked/broken write can never deadlock the test.
+    let stream = UnixStream::connect(&sock).unwrap();
+    let mut wstream = stream.try_clone().unwrap();
+    let writer = std::thread::spawn(move || {
+        let chunk = vec![b'A'; 64 * 1024];
+        for _ in 0..40 {
+            // ~2.5 MiB total; stop as soon as the daemon stops draining the socket.
+            if wstream.write_all(&chunk).is_err() {
+                break;
+            }
+        }
+        let _ = wstream.flush();
+    });
+
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut resp = String::new();
+    reader.read_line(&mut resp).unwrap();
+    writer.join().ok();
+    assert!(
+        resp.contains("\"status\":\"error\""),
+        "oversized request should be refused with an error: {resp}"
+    );
+
+    // Crucially, the daemon is still alive and answers a normal request afterwards.
+    assert!(unlocked(&sock), "daemon should stay responsive after an oversized request");
+
+    child.kill().ok();
+    child.wait().ok();
+}
+
+#[test]
 fn status_reports_count_even_when_locked() {
     let dir = tempfile::tempdir().unwrap();
     setup_vault(dir.path());

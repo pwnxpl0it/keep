@@ -7,11 +7,16 @@ use crate::protocol::{Request, Response, SecretMeta};
 use crate::vault::{self, Secret, Vault};
 use anyhow::{Context, Result};
 use age::secrecy::SecretString;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
+
+/// Maximum bytes accepted for a single request line. Requests are small JSON; this is a
+/// generous ceiling that still bounds the memory a misbehaving client can force us to
+/// allocate per connection.
+const MAX_REQUEST_BYTES: u64 = 1 << 20; // 1 MiB
 
 struct State {
     vault: Option<Vault>,
@@ -146,9 +151,17 @@ fn handle_conn(stream: UnixStream, state: Arc<Mutex<State>>, own_uid: u32) -> Re
         return Ok(());
     }
 
-    let mut reader = BufReader::new(stream.try_clone()?);
+    // Cap the request line. Requests are small JSON; without a limit a peer that streams
+    // bytes and never sends a newline would force an unbounded allocation and OOM the
+    // daemon (which serves every agent). Read through a Take so we can never buffer more
+    // than the cap, and reject a line that reaches it without terminating.
+    let mut reader = BufReader::new(stream.try_clone()?).take(MAX_REQUEST_BYTES);
     let mut line = String::new();
-    reader.read_line(&mut line)?;
+    let n = reader.read_line(&mut line)?;
+    if n as u64 >= MAX_REQUEST_BYTES && !line.ends_with('\n') {
+        write_response(&stream, &Response::Error { message: "request too large".into() })?;
+        return Ok(());
+    }
     if line.trim().is_empty() {
         return Ok(());
     }
