@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2021"
 description = "A local credential broker for AI agents: encrypted vault, per-agent scoping, audit log."
 license = "MIT"
+authors = ["Mohamed Tarek @pwnxpl0it"]
+repository = "https://github.com/pwnxpl0it/keep"
 
 [[bin]]
 name = "keep"
