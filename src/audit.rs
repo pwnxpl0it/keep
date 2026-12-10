@@ -51,8 +51,14 @@ pub fn append(path: &Path, entry: &AuditEntry) -> Result<()> {
         std::fs::create_dir_all(dir).ok();
     }
     let mut f = open_append(path)?;
-    let line = serde_json::to_string(entry).context("serializing audit entry")?;
-    writeln!(f, "{line}").context("writing audit log")?;
+    // Build the record and its newline into one buffer and emit it with a single write.
+    // `writeln!` issues separate writes for the record and the `\n`; under O_APPEND each
+    // write is atomic but a *pair* is not, so two concurrent appends (the daemon handles
+    // each connection on its own thread) could interleave and corrupt the JSONL. One
+    // write_all of "<json>\n" keeps each entry a single atomic append.
+    let mut line = serde_json::to_string(entry).context("serializing audit entry")?;
+    line.push('\n');
+    f.write_all(line.as_bytes()).context("writing audit log")?;
     Ok(())
 }
 
@@ -74,4 +80,51 @@ fn open_append(path: &Path) -> Result<std::fs::File> {
         .append(true)
         .open(path)
         .with_context(|| format!("opening audit log {}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// Many threads appending concurrently to one log must not interleave: every entry
+    /// stays one whole, parseable JSON line, and the count is exact. Before the
+    /// single-write fix the record and its newline were separate writes that could splice
+    /// together under O_APPEND.
+    #[test]
+    fn concurrent_appends_do_not_interleave() {
+        const THREADS: usize = 8;
+        const PER: usize = 200;
+        let dir = tempfile::tempdir().unwrap();
+        let path = Arc::new(dir.path().join("audit.log"));
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                let path = Arc::clone(&path);
+                std::thread::spawn(move || {
+                    for i in 0..PER {
+                        let entry = AuditEntry::new("agent", "get", "granted")
+                            .secret(format!("s{t}-{i}"))
+                            .detail("x".repeat(64));
+                        append(&path, &entry).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let content = std::fs::read_to_string(&*path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            lines.len(),
+            THREADS * PER,
+            "line count mismatch — concurrent writes interleaved"
+        );
+        for line in lines {
+            serde_json::from_str::<serde_json::Value>(line)
+                .unwrap_or_else(|e| panic!("corrupt audit line {line:?}: {e}"));
+        }
+    }
 }
