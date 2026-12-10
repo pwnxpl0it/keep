@@ -1,0 +1,181 @@
+name: Release
+
+# Publishes static-ish release binaries for Linux and macOS (x86_64 + arm64) and attaches
+# them, with SHA-256 checksums, to the GitHub Release.
+#
+# Trigger either way:
+#   * push a tag:      git tag v0.1.0 && git push origin v0.1.0
+#   * or publish a GitHub Release (its tag drives the build)
+#   * or run manually (workflow_dispatch) with a tag input
+#
+# Windows binaries are NOT built yet: keep's daemon/client use Unix-domain sockets and
+# `exec()`, so the crate does not compile on Windows. The signed-Windows job is prepared
+# below (commented out) and uses Authenticode via signtool + a PFX stored in secrets; enable
+# it once Windows support lands.
+
+on:
+  push:
+    tags: ['v*']
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to build and attach artifacts to (e.g. v0.1.0)'
+        required: true
+
+permissions:
+  contents: write  # create the release / upload assets
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN: keep
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            linker: gcc-aarch64-linux-gnu
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install cross linker (aarch64 Linux)
+        if: matrix.linker != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.linker }}
+          mkdir -p .cargo
+          cat >> .cargo/config.toml <<'EOF'
+          [target.aarch64-unknown-linux-gnu]
+          linker = "aarch64-linux-gnu-gcc"
+          EOF
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        id: package
+        shell: bash
+        run: |
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          dist="${BIN}-${tag}-${{ matrix.target }}"
+          mkdir "$dist"
+          cp "target/${{ matrix.target }}/release/${BIN}" "$dist/"
+          cp README.md "$dist/" 2>/dev/null || true
+          cp LICENSE* "$dist/" 2>/dev/null || true
+          tar -czf "${dist}.tar.gz" "$dist"
+          shasum -a 256 "${dist}.tar.gz" > "${dist}.tar.gz.sha256"
+          echo "artifact=${dist}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: |
+            ${{ steps.package.outputs.artifact }}.tar.gz
+            ${{ steps.package.outputs.artifact }}.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Attach artifacts to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          # Ensure a release exists for this tag (no-op if one already does).
+          if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "$tag" --generate-notes
+          fi
+          gh release upload "$tag" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+
+# ---------------------------------------------------------------------------------------
+# DEFERRED: signed Windows build. Enable this job (and add `windows` to any gating) once
+# keep compiles on Windows (daemon/client ported off Unix-domain sockets, exec() off
+# execvp). It produces an Authenticode-signed keep.exe.
+#
+# Required repository secrets:
+#   WINDOWS_CERT_BASE64    - base64 of your code-signing certificate (.pfx)
+#   WINDOWS_CERT_PASSWORD  - the .pfx password
+# When the secret is absent (e.g. a fork), the binary is published unsigned with a notice.
+#
+#  build-windows:
+#    name: build x86_64-pc-windows-msvc (signed)
+#    runs-on: windows-latest
+#    permissions:
+#      contents: write
+#    steps:
+#      - uses: actions/checkout@v4
+#        with:
+#          ref: ${{ github.event.inputs.tag || github.ref }}
+#      - name: Install Rust
+#        uses: dtolnay/rust-toolchain@stable
+#        with:
+#          targets: x86_64-pc-windows-msvc
+#      - name: Build
+#        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+#      - name: Sign (Authenticode)
+#        shell: pwsh
+#        env:
+#          CERT_B64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+#          CERT_PW:  ${{ secrets.WINDOWS_CERT_PASSWORD }}
+#        run: |
+#          $exe = "target/x86_64-pc-windows-msvc/release/keep.exe"
+#          if ([string]::IsNullOrEmpty($env:CERT_B64)) {
+#            Write-Warning "WINDOWS_CERT_BASE64 not set - publishing UNSIGNED keep.exe"
+#          } else {
+#            $pfx = "$env:RUNNER_TEMP/codesign.pfx"
+#            [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CERT_B64))
+#            $signtool = (Get-ChildItem "C:/Program Files (x86)/Windows Kits/10/bin/*/x64/signtool.exe" |
+#                         Sort-Object FullName -Descending | Select-Object -First 1).FullName
+#            & $signtool sign /f $pfx /p $env:CERT_PW /fd sha256 `
+#                /tr http://timestamp.digicert.com /td sha256 $exe
+#            & $signtool verify /pa $exe
+#            Remove-Item $pfx -Force
+#          }
+#      - name: Package
+#        shell: bash
+#        run: |
+#          tag="${{ github.event.inputs.tag || github.ref_name }}"
+#          dist="keep-${tag}-x86_64-pc-windows-msvc"
+#          mkdir "$dist"
+#          cp target/x86_64-pc-windows-msvc/release/keep.exe "$dist/"
+#          cp README.md "$dist/" 2>/dev/null || true
+#          7z a "${dist}.zip" "$dist"
+#          sha256sum "${dist}.zip" > "${dist}.zip.sha256"
+#      - name: Attach to release
+#        env:
+#          GH_TOKEN: ${{ github.token }}
+#        run: |
+#          tag="${{ github.event.inputs.tag || github.ref_name }}"
+#          gh release upload "$tag" keep-*.zip keep-*.zip.sha256 --repo "$GITHUB_REPOSITORY" --clobber
