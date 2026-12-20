@@ -481,3 +481,197 @@ fn agents_warns_when_listing_secrets_into_a_committable_file() {
         env.run(&["agents", "--out", outside.to_str().unwrap(), "--list-secrets"], None);
     assert!(!err.contains("warning"), "non-repo file should not warn: {err}");
 }
+
+// ---- hybrid post-quantum recipient encryption (`keep init --pq`, `keep pq ...`) ----
+
+fn data(env: &Env, file: &str) -> std::path::PathBuf {
+    env.dir.path().join("data").join(file)
+}
+
+/// Decrypt the vault file with an external age identity, as a recovery key holder would.
+fn decrypt_vault_with(env: &Env, identity: &dyn age::Identity) -> Option<String> {
+    use std::io::Read;
+    let bytes = std::fs::read(data(env, "vault.age")).unwrap();
+    let decryptor = age::Decryptor::new(&bytes[..]).ok()?;
+    let mut reader = decryptor.decrypt(std::iter::once(identity)).ok()?;
+    let mut out = String::new();
+    reader.read_to_string(&mut out).unwrap();
+    Some(out)
+}
+
+fn is_passphrase_vault(env: &Env) -> bool {
+    let bytes = std::fs::read(data(env, "vault.age")).unwrap();
+    age::Decryptor::new(&bytes[..]).unwrap().is_scrypt()
+}
+
+#[test]
+fn pq_init_roundtrip_and_status() {
+    let env = Env::new();
+    assert!(env.run(&["init", "--pq"], None).0);
+    assert!(!is_passphrase_vault(&env), "vault must be recipient-encrypted, not scrypt");
+    assert!(data(&env, "identity.age").exists());
+    let (ok, _, err) = env.run(&["add", "tok"], Some("pq-secret-value"));
+    assert!(ok, "{err}");
+    let (ok, out, _) = env.run(&["get", "tok"], None);
+    assert!(ok && out == "pq-secret-value", "got {out:?}");
+    let (_, out, _) = run_no_passphrase(&env, &["status"]);
+    assert!(out.contains("encryption: hybrid post-quantum"), "{out}");
+}
+
+#[test]
+fn pq_keyring_is_passphrase_protected() {
+    let env = Env::new();
+    assert!(env.run(&["init", "--pq"], None).0);
+    let raw = std::fs::read(data(&env, "identity.age")).unwrap();
+    assert!(!String::from_utf8_lossy(&raw).contains("AGE-SECRET-KEY"), "identity stored in clear");
+    assert!(age::Decryptor::new(&raw[..]).unwrap().is_scrypt());
+    let out = env.cmd().args(["get", "x"]).env("KEEP_PASSPHRASE", "wrong").output().unwrap();
+    assert!(!out.status.success(), "wrong passphrase must not open a pq vault");
+}
+
+#[test]
+fn pq_enable_and_disable_keep_secrets() {
+    let env = Env::new();
+    init_with_github(&env);
+    assert!(is_passphrase_vault(&env));
+
+    assert!(env.run(&["pq", "enable"], None).0);
+    assert!(!is_passphrase_vault(&env));
+    assert!(!env.run(&["pq", "enable"], None).0, "enabling twice must fail");
+    assert_eq!(env.run(&["get", "github", "--as", "claude"], None).1, "ghp_TESTVALUE");
+
+    assert!(env.run(&["pq", "disable"], None).0);
+    assert!(is_passphrase_vault(&env));
+    assert!(!data(&env, "identity.age").exists());
+    assert_eq!(env.run(&["get", "github", "--as", "claude"], None).1, "ghp_TESTVALUE");
+}
+
+#[test]
+fn pq_extra_recipient_can_decrypt_until_removed() {
+    let env = Env::new();
+    assert!(env.run(&["init", "--pq"], None).0);
+    assert!(env.run(&["add", "tok"], Some("recover-me")).0);
+
+    let backup = age::pq::Identity::generate();
+    let backup_pub = backup.to_public().to_string();
+    assert!(decrypt_vault_with(&env, &backup).is_none());
+
+    let (ok, _, err) = env.run(&["pq", "add", &backup_pub], None);
+    assert!(ok, "{err}");
+    assert!(env.run(&["pq", "list"], None).1.contains(&backup_pub));
+    assert!(decrypt_vault_with(&env, &backup).unwrap().contains("recover-me"));
+    // Later saves keep encrypting to it.
+    assert!(env.run(&["add", "tok2"], Some("second")).0);
+    assert!(decrypt_vault_with(&env, &backup).unwrap().contains("second"));
+    assert!(!env.run(&["pq", "add", &backup_pub], None).0, "duplicate must fail");
+
+    assert!(env.run(&["pq", "rm", &backup_pub], None).0);
+    assert!(decrypt_vault_with(&env, &backup).is_none());
+    assert_eq!(env.run(&["get", "tok2"], None).1, "second");
+}
+
+#[test]
+fn pq_rejects_classical_recipients() {
+    let env = Env::new();
+    assert!(env.run(&["init", "--pq"], None).0);
+    #[allow(deprecated)]
+    let classical = age::x25519::Identity::generate().to_public().to_string();
+    let (ok, _, err) = env.run(&["pq", "add", &classical], None);
+    assert!(!ok && err.contains("post-quantum"), "{err}");
+    assert!(!env.run(&["pq", "add", "garbage"], None).0);
+}
+
+#[test]
+fn pq_missing_keyring_fails_closed() {
+    let env = Env::new();
+    assert!(env.run(&["init", "--pq"], None).0);
+    assert!(env.run(&["add", "tok"], Some("v")).0);
+    let before = std::fs::read(data(&env, "vault.age")).unwrap();
+    std::fs::rename(data(&env, "identity.age"), data(&env, "moved")).unwrap();
+
+    let (ok, _, err) = env.run(&["get", "tok"], None);
+    assert!(!ok && err.contains("identity.age is missing"), "{err}");
+    // No silent downgrade to a passphrase vault: nothing gets rewritten.
+    assert!(!env.run(&["add", "tok2"], Some("w")).0);
+    assert_eq!(std::fs::read(data(&env, "vault.age")).unwrap(), before);
+}
+
+#[test]
+fn pq_refuses_a_keyring_not_sealed_with_the_passphrase() {
+    let env = Env::new();
+    assert!(env.run(&["init", "--pq"], None).0);
+    // A same-user process without the passphrase can only write a recipient-encrypted
+    // file; keep must refuse it rather than trust an attacker-chosen recipient list.
+    let attacker = age::pq::Identity::generate();
+    let enc = age::Encryptor::with_recipients(std::iter::once(
+        &attacker.to_public() as &dyn age::Recipient,
+    ))
+    .unwrap();
+    let mut forged = Vec::new();
+    let mut w = enc.wrap_output(&mut forged).unwrap();
+    w.write_all(b"{}").unwrap();
+    w.finish().unwrap();
+    std::fs::write(data(&env, "identity.age"), forged).unwrap();
+    let (ok, _, err) = env.run(&["add", "tok"], Some("v"));
+    assert!(!ok && err.contains("not passphrase-encrypted"), "{err}");
+}
+
+fn start_daemon(env: &Env) -> DaemonGuard {
+    let child = env
+        .cmd()
+        .args(["daemon", "--ttl", "300", "--foreground"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let guard = DaemonGuard(child);
+    for _ in 0..100 {
+        if env.run(&["status"], None).1.contains("daemon: running") {
+            return guard;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("daemon did not start");
+}
+
+#[test]
+fn pq_vault_works_through_the_daemon() {
+    let env = Env::new();
+    assert!(env.run(&["init", "--pq"], None).0);
+    let _guard = start_daemon(&env);
+    assert!(env.run(&["add", "tok"], Some("via-daemon")).0);
+    assert!(!is_passphrase_vault(&env), "daemon save must stay post-quantum");
+    let (_, out, _) = run_no_passphrase(&env, &["get", "tok"]);
+    assert_eq!(out, "via-daemon");
+}
+
+#[test]
+fn pq_daemon_follows_keyring_changes_and_relocks() {
+    let env = Env::new();
+    assert!(env.run(&["init", "--pq"], None).0);
+    let _guard = start_daemon(&env);
+    let backup = age::pq::Identity::generate();
+    let backup_pub = backup.to_public().to_string();
+
+    // A recipient added directly while the daemon runs is honored by daemon writes.
+    assert!(env.run(&["pq", "add", &backup_pub], None).0);
+    assert!(env.run(&["add", "tok"], Some("after-add")).0);
+    assert!(decrypt_vault_with(&env, &backup).unwrap().contains("after-add"));
+
+    // Disabling pq while the daemon runs: daemon writes go back to the passphrase.
+    assert!(env.run(&["pq", "disable"], None).0);
+    assert!(env.run(&["add", "tok2"], Some("after-disable")).0);
+    assert!(is_passphrase_vault(&env));
+    assert!(decrypt_vault_with(&env, &backup).is_none());
+    assert!(env.run(&["pq", "enable"], None).0);
+
+    // Lock, a wrong passphrase is refused, the right one unlocks the pq vault again.
+    assert!(env.run(&["lock"], None).0);
+    let bad = env.cmd().arg("unlock").env("KEEP_PASSPHRASE", "WRONG").output().unwrap();
+    assert!(!bad.status.success(), "wrong passphrase must not unlock a pq vault");
+    let (ok, _, err) = env.run(&["unlock"], None);
+    assert!(ok, "unlock failed: {err}");
+    let (_, out, _) = run_no_passphrase(&env, &["get", "tok2"]);
+    assert_eq!(out, "after-disable");
+}

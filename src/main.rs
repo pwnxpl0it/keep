@@ -30,7 +30,17 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Create a new encrypted vault.
-    Init,
+    Init {
+        /// Encrypt the vault to a hybrid post-quantum (ML-KEM-768 + X25519) identity,
+        /// kept in a passphrase-protected keyring next to the vault.
+        #[arg(long)]
+        pq: bool,
+    },
+    /// Manage hybrid post-quantum recipient encryption (requires the passphrase).
+    Pq {
+        #[command(subcommand)]
+        action: commands::PqAction,
+    },
     /// Add or update a secret (value read from stdin or a no-echo prompt).
     Add {
         name: String,
@@ -146,7 +156,8 @@ fn run() -> Result<()> {
     let paths = Paths::resolve()?;
 
     match cli.cmd {
-        Cmd::Init => commands::init(&paths),
+        Cmd::Init { pq } => commands::init(&paths, pq),
+        Cmd::Pq { action } => commands::pq(&paths, action),
         Cmd::Add { name, env, host, allow, desc } => {
             commands::add(&paths, name, env, host, allow, desc)
         }

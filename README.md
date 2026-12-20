@@ -179,11 +179,45 @@ itself.
 Keys: `↑↓`/`jk` nav · `⏎` reveal · `c` copy · `e` exec · `a` add · `E` edit · `d` delete ·
 `l` lock · `/` filter · `tab` pane · `q` quit.
 
+## Post-quantum recipients (`keep pq`)
+
+By default the vault is age-encrypted to your passphrase (scrypt + ChaCha20-Poly1305).
+That is symmetric cryptography, so it is **already safe against quantum computers**; the
+weak point is the passphrase's strength.
+
+Turn on recipient encryption when you want the vault encrypted to **public keys**, for
+example an offline recovery key or a second machine. The vault is then encrypted to a
+**hybrid post-quantum** age identity (ML-KEM-768 + X25519, `age1pq1…`), never to classical
+X25519/SSH keys, which a future quantum computer could break ("harvest now, decrypt later").
+
+```sh
+keep init --pq                  # new vault, encrypted to a fresh hybrid PQ identity
+keep pq enable                  # or: convert an existing passphrase vault
+keep pq add age1pq1...          # also encrypt to a recovery key (only age1pq1... accepted)
+keep pq list                    # show the extra recipients
+keep pq rm age1pq1...           # stop encrypting to it
+keep pq disable                 # back to passphrase-only encryption
+```
+
+The identity and the recipient list live in `identity.age` next to the vault, encrypted
+with your passphrase. Day to day nothing changes: every command still asks for the same
+passphrase, and the daemon works as before. Since only someone who knows the passphrase
+can write a valid `identity.age`, a same-user process cannot insert its own recipient. If
+`identity.age` is missing or not passphrase-sealed, `keep` refuses to open or re-encrypt
+the vault rather than fall back silently. Back it up together with `vault.age`. Removing a
+recipient only affects future writes: copies of the vault made before can still be
+decrypted with that key.
+
+Generate a recovery key with any age tool that supports hybrid post-quantum keys, keep
+its secret half offline, and decrypt the vault with it if you lose the passphrase. The
+decrypted vault is JSON.
+
 ## Commands
 
 | Command | Purpose |
 |---|---|
-| `keep init` | create the encrypted vault |
+| `keep init [--pq]` | create the encrypted vault (`--pq`: hybrid post-quantum recipient encryption) |
+| `keep pq <enable\|disable\|list\|add r\|rm r>` | manage hybrid post-quantum recipients (needs the passphrase) |
 | `keep add <name> [--env E] [--host H]... [--allow a,b] [--desc ...]` | add/update a secret (value from stdin or no-echo prompt) |
 | `keep get <name> [--as agent]` | print a value to stdout |
 | `keep list` | list names + metadata (never values or allow-lists) |
@@ -197,7 +231,7 @@ Keys: `↑↓`/`jk` nav · `⏎` reveal · `c` copy · `e` exec · `a` add · `E
 | `keep git-credential <get\|store\|erase>` | git credential helper protocol |
 | `keep daemon [--ttl secs]` | run the broker daemon |
 | `keep lock` / `keep unlock` | drop / re-load the daemon's in-memory vault |
-| `keep status` | show daemon/vault state |
+| `keep status` | show daemon/vault state and how the vault is encrypted |
 | `keep audit [--tail N]` | view the audit log |
 | `keep tui` | terminal dashboard (browse, reveal, lock, live audit) |
 
@@ -206,6 +240,7 @@ Keys: `↑↓`/`jk` nav · `⏎` reveal · `c` copy · `e` exec · `a` add · `E
 | | |
 |---|---|
 | Vault | `~/.local/share/keep/vault.age` (0600) |
+| PQ keyring | `~/.local/share/keep/identity.age` (0600, passphrase-encrypted; only with `--pq`) |
 | Public index | `~/.local/share/keep/vault.index.json` (0600, cleartext — names/env/hosts only) |
 | Audit log | `~/.local/share/keep/audit.log` (0600, JSONL) |
 | Socket | `$XDG_RUNTIME_DIR/keep.sock` (0600) |
