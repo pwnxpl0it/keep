@@ -386,7 +386,8 @@ const MARK_START: &str = "<!-- keep:managed:start -->";
 const MARK_END: &str = "<!-- keep:managed:end -->";
 
 /// Default, embedded spark template for the agent instruction block. Overridable
-/// with `--template`. Placeholders: title, secrets, agent.
+/// with `--template`. Placeholders: title, secrets, agent. `secrets` holds a pointer to
+/// `keep list` unless `--list-secrets` asks for the name table (see [`agents`]).
 const DEFAULT_AGENTS_TEMPLATE: &str = r#"## {{$title}}
 
 Credentials live in a local **keep** vault. The values never need to enter your
@@ -408,7 +409,7 @@ keep render <template> --scope <name> --out <path>
 - Never echo, log, print, or commit a secret, and never paste one into a message or a file.
 - For git over HTTPS, auth is handled by keep's credential helper — just run `git` normally.
 
-**Available credentials** (names and env vars only; values stay encrypted in the vault):
+**Finding credentials**
 
 {{$secrets}}
 
@@ -423,22 +424,20 @@ pub fn agents(
     stdout: bool,
     template: Option<std::path::PathBuf>,
     agent: Option<String>,
+    list_secrets: bool,
 ) -> Result<()> {
     let agent = agent_name(agent);
-    let metas = load_metadata(paths)?;
 
-    let secrets_md = if metas.is_empty() {
-        "_No secrets stored yet. Add one with `keep add <name>`._".to_string()
+    // By default the block names no secrets: it is meant for CLAUDE.md/AGENTS.md, which
+    // are usually committed, and the names and hosts are an inventory of the vault. The
+    // agent looks them up at runtime with `keep list` instead (passphrase-free, no values).
+    let secrets_md = if !list_secrets {
+        "Run `keep list` to see the credentials in the vault (names and env vars only, never \
+         values), then pass a name from it to `--scope`. Names are not written here, so this \
+         file is safe to commit."
+            .to_string()
     } else {
-        // No scope/allow-list column: agents must not learn which `--as` names are
-        // permitted, or they could impersonate them. Policy is the user's, via `keep acl`.
-        let mut t = String::from("| secret | env var | hosts |\n|---|---|---|\n");
-        for m in &metas {
-            let env = m.env.clone().unwrap_or_else(|| derive_env_name(&m.name));
-            let hosts = if m.hosts.is_empty() { "—".to_string() } else { m.hosts.join(", ") };
-            t.push_str(&format!("| `{}` | `{}` | {} |\n", m.name, env, hosts));
-        }
-        t
+        names_table(&load_metadata(paths)?)
     };
 
     let tmpl_str = match &template {
@@ -480,12 +479,63 @@ pub fn agents(
             write_atomic(path, merged.as_bytes())
                 .with_context(|| format!("writing {}", path.display()))?;
             eprintln!("keep: updated the managed block in {}", path.display());
+            if list_secrets && git_would_commit(path) {
+                eprintln!(
+                    "keep: warning: {} is not git-ignored, and this block lists your secret \
+                     names and hosts. Committing it publishes the vault's inventory. Use a \
+                     local-only file such as CLAUDE.local.md, or add it to .gitignore.",
+                    path.display()
+                );
+            }
         }
         None => {
             println!("{block}");
         }
     }
     Ok(())
+}
+
+/// The opt-in (`--list-secrets`) table of secret names, env vars and hosts.
+fn names_table(metas: &[SecretMeta]) -> String {
+    if metas.is_empty() {
+        return "_No secrets stored yet. Add one with `keep add <name>`._".to_string();
+    }
+    // No scope/allow-list column: agents must not learn which `--as` names are
+    // permitted, or they could impersonate them. Policy is the user's, via `keep acl`.
+    let mut t = String::from(
+        "Names and env vars only; values stay encrypted in the vault:\n\n\
+         | secret | env var | hosts |\n|---|---|---|\n",
+    );
+    for m in metas {
+        let env = m.env.clone().unwrap_or_else(|| derive_env_name(&m.name));
+        let hosts = if m.hosts.is_empty() { "—".to_string() } else { m.hosts.join(", ") };
+        t.push_str(&format!("| `{}` | `{}` | {} |\n", m.name, env, hosts));
+    }
+    t
+}
+
+/// True when `path` sits in a git work tree and git would not ignore it (it is tracked,
+/// or untracked and not matched by `.gitignore`), i.e. it could be committed. Any failure
+/// (no git, not a repo) answers false: this only drives a warning.
+fn git_would_commit(path: &std::path::Path) -> bool {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    let Some(file) = path.file_name() else { return false };
+    // `check-ignore` exits 0 if ignored, 1 if not, 128 outside a repo. Tracked files are
+    // never reported as ignored, so they answer 1 too.
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["check-ignore", "-q", "--"])
+        .arg(file)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|st| st.code() == Some(1))
+        .unwrap_or(false)
 }
 
 /// Insert `block` into `existing` between the managed markers: replace the region if a

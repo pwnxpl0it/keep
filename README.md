@@ -102,6 +102,12 @@ keep agents --as claude --out AGENTS.md    # insert/update the managed block in 
 keep agents --stdout                        # print it instead
 ```
 
+By default the block **names no secrets**: it tells the agent to run `keep list` when it
+needs a name. `CLAUDE.md`/`AGENTS.md` are usually committed, and a table of secret names
+and hosts is an inventory of your vault, which you don't want in a public repo. To embed
+the table anyway, pass `--list-secrets`, ideally into a git-ignored file such as
+`CLAUDE.local.md`. `keep agents` warns if you list names into a file git would commit.
+
 Set `KEEP_AGENT=<name>` in each agent's environment so every call is attributed and scoped
 automatically; scope secrets to those names with `keep add --allow <name>`.
 
@@ -187,7 +193,7 @@ Keys: `↑↓`/`jk` nav · `⏎` reveal · `c` copy · `e` exec · `a` add · `E
 | `keep exec [--as a] --scope n,m -- <cmd>` | run a command with secrets in the child env only |
 | `keep env <names...> [--as a]` | print `export VAR=...` lines (whole-shell load) |
 | `keep render <tmpl> --scope n [--as a] [--out f \| --stdout]` | fill a template from the vault |
-| `keep agents [--out f] [--as a] [--template t]` | generate/update the agent instruction block |
+| `keep agents [--out f] [--as a] [--template t] [--list-secrets]` | generate/update the agent instruction block |
 | `keep git-credential <get\|store\|erase>` | git credential helper protocol |
 | `keep daemon [--ttl secs]` | run the broker daemon |
 | `keep lock` / `keep unlock` | drop / re-load the daemon's in-memory vault |

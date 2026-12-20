@@ -104,6 +104,10 @@ enum Cmd {
         /// Agent name the block addresses (default: $KEEP_AGENT or "cli").
         #[arg(long = "as")]
         agent: Option<String>,
+        /// Embed the secret names/env vars/hosts in the block. Off by default: the block
+        /// usually lands in a committed file, so agents run `keep list` instead.
+        #[arg(long)]
+        list_secrets: bool,
     },
     /// Git credential helper protocol (configure as credential.helper).
     GitCredential { action: String },
@@ -156,8 +160,8 @@ fn run() -> Result<()> {
         Cmd::Render { template, scope, agent, out, stdout } => {
             commands::render(&paths, template, scope, agent, out, stdout)
         }
-        Cmd::Agents { out, stdout, template, agent } => {
-            commands::agents(&paths, out, stdout, template, agent)
+        Cmd::Agents { out, stdout, template, agent, list_secrets } => {
+            commands::agents(&paths, out, stdout, template, agent, list_secrets)
         }
         Cmd::GitCredential { action } => commands::git_credential(&paths, action),
         Cmd::Daemon { ttl, foreground } => daemon::run(&paths, ttl, foreground),
