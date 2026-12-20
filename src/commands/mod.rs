@@ -5,7 +5,7 @@ use crate::client;
 use crate::config::Paths;
 use crate::protocol::{Request, Response, SecretMeta};
 use crate::resolve::{GetOutcome, Resolver};
-use crate::vault::{self, derive_env_name, Secret, Vault};
+use crate::vault::{self, derive_env_name, Keyring, Secret, Vault};
 use anyhow::{bail, Context, Result};
 use std::io::{IsTerminal, Read, Write};
 
@@ -54,7 +54,7 @@ pub fn agent_name(explicit: Option<String>) -> String {
         .unwrap_or_else(|| "cli".to_string())
 }
 
-pub fn init(paths: &Paths) -> Result<()> {
+pub fn init(paths: &Paths, pq: bool) -> Result<()> {
     paths.ensure_dirs()?;
     let vault_path = paths.vault_file();
     if vault_path.exists() {
@@ -62,9 +62,111 @@ pub fn init(paths: &Paths) -> Result<()> {
     }
     let pass = vault::obtain_passphrase(true)?;
     let vault = Vault::new();
-    vault.save(&vault_path, &pass)?;
+    if pq {
+        let keyring = Keyring::generate();
+        keyring.save(&vault::keyring_file(&vault_path), &pass)?;
+        vault.save_pq(&vault_path, &keyring)?;
+    } else {
+        vault.save(&vault_path, &pass)?;
+    }
     sync_index(paths, &vault);
     println!("Initialized empty vault at {}", vault_path.display());
+    if pq {
+        println!("Encrypted to a hybrid post-quantum (ML-KEM-768 + X25519) identity.");
+    }
+    Ok(())
+}
+
+/// Actions for `keep pq`.
+#[derive(clap::Subcommand)]
+pub enum PqAction {
+    /// Re-encrypt an existing passphrase vault to a new hybrid post-quantum identity.
+    Enable,
+    /// Re-encrypt the vault to the passphrase only and delete the post-quantum keyring.
+    Disable,
+    /// List the extra recipients the vault is encrypted to.
+    List,
+    /// Also encrypt the vault to another hybrid post-quantum recipient (age1pq1...),
+    /// e.g. an offline recovery key.
+    Add { recipient: String },
+    /// Stop encrypting the vault to a recipient.
+    Rm { recipient: String },
+}
+
+/// `keep pq ...`: manage hybrid post-quantum recipient encryption. Every action unlocks
+/// the vault with the passphrase and re-encrypts it, so it works the same whether or not
+/// a daemon is running (the daemon reloads the vault when the file changes).
+pub fn pq(paths: &Paths, action: PqAction) -> Result<()> {
+    let vault_path = paths.vault_file();
+    if !vault_path.exists() {
+        bail!("no vault found — run `keep init` first");
+    }
+    let keyring_path = vault::keyring_file(&vault_path);
+    let pass = vault::obtain_passphrase(false)?;
+    let vault = Vault::load(&vault_path, &pass)?;
+    let existing = Keyring::load(&keyring_path, &pass)?;
+    let need = |k: Option<Keyring>| {
+        k.ok_or_else(|| anyhow::anyhow!("post-quantum encryption is off — run `keep pq enable`"))
+    };
+
+    match action {
+        PqAction::Enable => {
+            if existing.is_some() {
+                bail!("post-quantum encryption is already enabled");
+            }
+            let keyring = Keyring::generate();
+            // Keyring first: if we stop between the two writes, the vault is still
+            // passphrase-encrypted and opens fine; the next save switches it over.
+            keyring.save(&keyring_path, &pass)?;
+            vault.save_pq(&vault_path, &keyring)?;
+            println!("Vault re-encrypted to a hybrid post-quantum (ML-KEM-768 + X25519) identity.");
+        }
+        PqAction::Disable => {
+            need(existing)?;
+            // Vault first, so it never depends on a keyring that is already gone.
+            vault.save_passphrase(&vault_path, &pass)?;
+            std::fs::remove_file(&keyring_path)
+                .with_context(|| format!("removing {}", keyring_path.display()))?;
+            println!("Vault re-encrypted to the passphrase only; post-quantum keyring removed.");
+        }
+        PqAction::List => {
+            let keyring = need(existing)?;
+            if keyring.recipients.is_empty() {
+                println!("(no extra recipients — only this vault's own identity)");
+            }
+            for r in &keyring.recipients {
+                println!("{r}");
+            }
+        }
+        PqAction::Add { recipient } => {
+            let mut keyring = need(existing)?;
+            let r = vault::parse_pq_recipient(&recipient)?.to_string();
+            if keyring.recipients.contains(&r) {
+                bail!("recipient already present");
+            }
+            keyring.recipients.push(r);
+            keyring.save(&keyring_path, &pass)?;
+            vault.save_pq(&vault_path, &keyring)?;
+            println!("Added recipient; vault re-encrypted.");
+        }
+        PqAction::Rm { recipient } => {
+            let mut keyring = need(existing)?;
+            let before = keyring.recipients.len();
+            let target = recipient.trim().to_string();
+            keyring.recipients.retain(|r| *r != target);
+            if keyring.recipients.len() == before {
+                bail!("recipient not found");
+            }
+            // Vault first: dropping the recipient from the keyring before the vault is
+            // re-encrypted would leave nothing recording that it can still decrypt.
+            vault.save_pq(&vault_path, &keyring)?;
+            keyring.save(&keyring_path, &pass)?;
+            println!(
+                "Removed recipient; vault re-encrypted. Copies of the vault made before now \
+                 can still be decrypted by that key."
+            );
+        }
+    }
     Ok(())
 }
 
@@ -674,6 +776,16 @@ pub fn unlock(paths: &Paths) -> Result<()> {
     }
 }
 
+/// Report how the vault file is encrypted, from its age header alone (no passphrase).
+fn print_encryption(vault_path: &std::path::Path) {
+    let mode = match std::fs::read(vault_path).ok().map(|b| vault::is_passphrase_encrypted(&b)) {
+        Some(Ok(true)) => "passphrase (scrypt)",
+        Some(Ok(false)) => "hybrid post-quantum (ML-KEM-768 + X25519)",
+        _ => "unknown",
+    };
+    println!("encryption: {mode}");
+}
+
 pub fn status(paths: &Paths) -> Result<()> {
     match client::query(&paths.socket_file(), &Request::Status).ok().flatten() {
         Some(Response::Status { unlocked, count }) => {
@@ -682,6 +794,7 @@ pub fn status(paths: &Paths) -> Result<()> {
                 if unlocked { "unlocked" } else { "locked" },
                 count
             );
+            print_encryption(&paths.vault_file());
             Ok(())
         }
         None => {
@@ -698,6 +811,7 @@ pub fn status(paths: &Paths) -> Result<()> {
                 ),
                 Err(_) => println!("daemon: not running\nvault:  present (locked)"),
             }
+            print_encryption(&v);
             Ok(())
         }
         other => bail!("unexpected daemon response: {other:?}"),
