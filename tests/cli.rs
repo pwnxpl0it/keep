@@ -173,7 +173,10 @@ fn metadata_commands_need_no_passphrase() {
 
     let doc = env.dir.path().join("AGENTS.md");
     let (ok, _, err) =
-        run_no_passphrase(&env, &["agents", "--out", doc.to_str().unwrap(), "--as", "claude"]);
+        run_no_passphrase(
+            &env,
+            &["agents", "--out", doc.to_str().unwrap(), "--as", "claude", "--list-secrets"],
+        );
     assert!(ok, "agents needed the passphrase: {err}");
     assert!(std::fs::read_to_string(&doc).unwrap().contains("GITHUB_TOKEN"));
 
@@ -229,10 +232,13 @@ fn agents_block_hides_the_allow_list() {
     init_with_github(&env);
     add_sentinel(&env);
     let doc = env.dir.path().join("AGENTS.md");
-    let (ok, _, err) = env.run(&["agents", "--out", doc.to_str().unwrap(), "--as", "claude"], None);
+    let (ok, _, err) = env.run(
+        &["agents", "--out", doc.to_str().unwrap(), "--as", "claude", "--list-secrets"],
+        None,
+    );
     assert!(ok, "agents failed: {err}");
     let body = std::fs::read_to_string(&doc).unwrap();
-    assert!(body.contains("DB_URL"), "metadata should still be listed");
+    assert!(body.contains("DB_URL"), "metadata should be listed with --list-secrets");
     assert!(!body.contains("zz-sentinel-agent"), "agents block leaked the allow-list");
     assert!(!body.to_lowercase().contains("| scope |"), "scope column should be gone");
 }
@@ -340,7 +346,7 @@ fn agents_block_is_generated_and_idempotent() {
     assert!(body.contains("<!-- keep:managed:start -->"));
     assert!(body.contains("<!-- keep:managed:end -->"));
     assert!(body.contains("keep exec"), "missing the golden-rule guidance");
-    assert!(body.contains("GITHUB_TOKEN"), "missing secret metadata");
+    assert!(body.contains("keep list"), "missing the runtime-discovery pointer");
     assert!(body.contains("agent `claude`"));
     assert!(!body.contains("ghp_TESTVALUE"), "agents block leaked a secret value");
 
@@ -403,4 +409,75 @@ fn git_credential_serves_https_only() {
     assert!(ok, "http get should still exit 0 (silent fallback): {err}");
     assert!(!out.contains("password"), "http must not receive a credential: {out}");
     assert!(!out.contains("ghp_TESTVALUE"), "http leaked the secret value: {out}");
+}
+
+#[test]
+fn agents_block_names_no_secrets_by_default() {
+    let env = Env::new();
+    init_with_github(&env); // github / GITHUB_TOKEN / github.com
+    add_sentinel(&env); // db / DB_URL
+    let (ok, out, err) = env.run(&["agents", "--as", "claude"], None);
+    assert!(ok, "agents failed: {err}");
+    assert!(out.contains("keep list"), "block should point agents at `keep list`: {out}");
+    for leaked in ["`github`", "GITHUB_TOKEN", "github.com", "`db`", "DB_URL", "| secret |"] {
+        assert!(!out.contains(leaked), "default block leaked {leaked}: {out}");
+    }
+
+    let (ok, out, _) = env.run(&["agents", "--as", "claude", "--list-secrets"], None);
+    assert!(ok);
+    assert!(out.contains("GITHUB_TOKEN") && out.contains("github.com") && out.contains("DB_URL"));
+}
+
+fn git(dir: &std::path::Path, args: &[&str]) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[test]
+fn agents_warns_when_listing_secrets_into_a_committable_file() {
+    let env = Env::new();
+    init_with_github(&env);
+    let repo = env.dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    if !git(&repo, &["init", "-q"]) {
+        eprintln!("git unavailable; skipping");
+        return;
+    }
+    let doc = repo.join("CLAUDE.md");
+    let doc_s = doc.to_str().unwrap();
+
+    // Names into a file git would commit: warn.
+    let (ok, _, err) = env.run(&["agents", "--out", doc_s, "--list-secrets"], None);
+    assert!(ok, "agents failed: {err}");
+    assert!(err.contains("not git-ignored"), "expected a commit warning: {err}");
+
+    // Still warns once the file is tracked.
+    assert!(git(&repo, &["add", "CLAUDE.md"]));
+    let (_, _, err) = env.run(&["agents", "--out", doc_s, "--list-secrets"], None);
+    assert!(err.contains("not git-ignored"), "tracked file should warn: {err}");
+
+    // Instructions-only block: nothing to warn about.
+    let (_, _, err) = env.run(&["agents", "--out", doc_s], None);
+    assert!(!err.contains("warning"), "default block should not warn: {err}");
+
+    // A git-ignored local file: no warning.
+    std::fs::write(repo.join(".gitignore"), "CLAUDE.local.md\n").unwrap();
+    let local = repo.join("CLAUDE.local.md");
+    let (ok, _, err) =
+        env.run(&["agents", "--out", local.to_str().unwrap(), "--list-secrets"], None);
+    assert!(ok, "agents failed: {err}");
+    assert!(!err.contains("warning"), "ignored file should not warn: {err}");
+
+    // Outside any repo: no warning.
+    let outside = env.dir.path().join("AGENTS.md");
+    let (_, _, err) =
+        env.run(&["agents", "--out", outside.to_str().unwrap(), "--list-secrets"], None);
+    assert!(!err.contains("warning"), "non-repo file should not warn: {err}");
 }
