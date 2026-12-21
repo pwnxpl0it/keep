@@ -307,7 +307,7 @@
         <div class="card col-3 reveal">
           <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></div>
           <h3>age-encrypted vault</h3>
-          <p>Every secret lives in one <code>vault.age</code> file, unlocked by a master passphrase. No plaintext tokens scattered across dotfiles and configs.</p>
+          <p>Every secret lives in one <code>vault.age</code> file, unlocked by a master passphrase — or encrypted to post-quantum keys with <code>keep pq</code>. No plaintext tokens scattered across dotfiles and configs.</p>
         </div>
         <div class="card col-3 reveal">
           <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2"><path d="M12 2 4 6v6c0 5 3.5 8 8 10 4.5-2 8-5 8-10V6l-8-4Z"/><path d="m9 12 2 2 4-4"/></svg></div>
@@ -343,6 +343,24 @@
             <div class="out">Never run <span class="no">keep get</span> into your context.</div>
             <div class="out">github → <span style="color:var(--cyan)">GITHUB_TOKEN</span> · npm → <span style="color:var(--cyan)">NPM_TOKEN</span></div>
             <div class="out">&lt;!-- keep:managed:end --&gt;</div>
+          </div>
+        </div>
+
+        <div class="card feature-wide col-6 reveal">
+          <div>
+            <div class="ico"><svg viewBox="0 0 24 24" fill="none" stroke-width="2"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 9.3-9.3M17 6l3 3M14 9l2 2"/></svg></div>
+            <h3>post-quantum ready</h3>
+            <p>Encrypt the vault to <b>hybrid post-quantum</b> keys (ML-KEM-768 + X25519) — add an offline recovery key without ever falling back to classical keys a future quantum computer could break. The key list is sealed with your passphrase, so an agent can't slip its own key in.</p>
+          </div>
+          <div class="mini-term">
+            <div class="cmd"><span class="accent">$</span> keep init --pq</div>
+            <div class="out">Encrypted to a hybrid post-quantum (ML-KEM-768 + X25519) identity.</div>
+            <div class="cmd"><span class="accent">$</span> keep pq add age1pq1…</div>
+            <div class="out">Added recipient; vault re-encrypted.</div>
+            <div class="cmd"><span class="accent">$</span> keep pq add age1qyqsz…</div>
+            <div class="out"><span class="no">error:</span> not a hybrid post-quantum age recipient</div>
+            <div class="cmd"><span class="accent">$</span> keep status</div>
+            <div class="out">encryption: <span style="color:var(--cyan)">hybrid post-quantum (ML-KEM-768 + X25519)</span></div>
           </div>
         </div>
       </div>
@@ -388,6 +406,7 @@
         <h2 class="sec-h">What it buys you.</h2>
         <ul class="claim-list">
           <li><span class="tick">✓</span><span><b>Encryption at rest</b> — one age-encrypted vault, not plaintext dotfiles.</span></li>
+          <li><span class="tick">✓</span><span><b>Quantum-safe</b> — the passphrase vault is symmetric crypto, already safe against quantum attacks; recipients, if you add them, must be hybrid post-quantum (<code style="font-family:var(--mono);color:var(--cyan)">age1pq1…</code>), never classical X25519 or SSH keys.</span></li>
           <li><span class="tick">✓</span><span><b>No plaintext sprawl</b> — <code style="font-family:var(--mono);color:var(--cyan)">exec</code> injects only into a child; never disk or history.</span></li>
           <li><span class="tick">✓</span><span><b>Scoping</b> — bounds the blast radius of a misconfigured agent.</span></li>
           <li><span class="tick">✓</span><span><b>No easy impersonation</b> — agents never see the allow-list, so they can't borrow another's <code style="font-family:var(--mono);color:var(--cyan)">--as</code> name; policy is viewed only via <code style="font-family:var(--mono);color:var(--cyan)">keep acl</code>, behind the passphrase.</span></li>
